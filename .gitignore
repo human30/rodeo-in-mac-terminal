@@ -1,3 +1,4 @@
-/hdr
+*.dylib
+*.so
 *.log
 .DS_Store
