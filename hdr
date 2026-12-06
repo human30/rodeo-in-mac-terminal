@@ -4,6 +4,6 @@ set -eu
 if [ "${1-}" = -- ]; then shift; [ $# -gt 0 ] || { echo "사용법: hdr [--debug 파일] [rodeo 인자...] 또는 hdr [--debug 파일] -- <명령어>" >&2; exit 2; }; else set -- rodeo ${1+"$@"}; fi
 [ -t 0 ] || { echo "hdr: 표준 입력이 대화형 터미널(TTY)이어야 합니다." >&2; exit 2; }
 command -v "$1" >/dev/null 2>&1 || { echo "hdr: PATH에서 '$1'를 찾을 수 없습니다." >&2; exit 127; }
-d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-case $(uname -s) in Darwin) p="$d/libhdr.dylib"; [ -f "$p" ] || p="$d/../lib/libhdr.dylib"; export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}";; *) p="$d/libhdr.so"; [ -f "$p" ] || p="$d/../lib/libhdr.so"; export LD_PRELOAD="$p${LD_PRELOAD:+:$LD_PRELOAD}";; esac
+d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd); p="$d/libhdr.dylib"; [ -f "$p" ] || p="$d/../lib/libhdr.dylib"
+export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
 exec "$@"
