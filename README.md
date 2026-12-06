@@ -12,7 +12,12 @@ PTY 프록시 프로세스를 두지 않아 입력 지연이 0 ms이며 일반 �
 
 ## 빌드 및 설치
 
-### macOS
+### Homebrew (macOS 권장)
+```sh
+brew install human30/tap/hdr
+```
+
+### 수동 빌드 (macOS)
 ```sh
 mkdir -p ~/.local/bin
 cc -O3 -dynamiclib -o ~/.local/bin/libhdr.dylib libhdr.c -lpthread
