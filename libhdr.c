@@ -56,9 +56,18 @@ static void osc_done(void) {
   uint64_t gen = ++cb_gen;
   dispatch_async(pbq, ^{
     static PasteboardRef pb;
-    if (gen == cb_gen && (pb || PasteboardCreate(kPasteboardClipboard, &pb) == noErr)) {
-      PasteboardClear(pb);
-      PasteboardPutItemFlavor(pb, (PasteboardItemID)1, CFSTR("public.utf8-plain-text"), cf, 0);
+    if (gen == cb_gen) {
+      if (!pb && PasteboardCreate(kPasteboardClipboard, &pb) != noErr) pb = NULL;
+      if (pb) {
+        PasteboardSynchronize(pb);
+        if (PasteboardClear(pb) != noErr || PasteboardPutItemFlavor(pb, (PasteboardItemID)1, CFSTR("public.utf8-plain-text"), cf, 0) != noErr) {
+          CFRelease(pb); pb = NULL;
+          if (PasteboardCreate(kPasteboardClipboard, &pb) == noErr) {
+            PasteboardClear(pb);
+            PasteboardPutItemFlavor(pb, (PasteboardItemID)1, CFSTR("public.utf8-plain-text"), cf, 0);
+          }
+        }
+      }
     }
     CFRelease(cf);
   });
@@ -111,7 +120,10 @@ static int feed(int fd, const u8 *b, size_t n) {
   return 0;
 }
 
+extern int close_nocancel(int) __asm__("_close$NOCANCEL");
 int hdr_close(int fd) { if ((unsigned)fd < 1024) fdc[fd] = 0; return close(fd); }
+int hdr_close_nc(int fd) { if ((unsigned)fd < 1024) fdc[fd] = 0; return close_nocancel(fd); }
+int hdr_dup2(int a, int b) { if ((unsigned)b < 1024) fdc[b] = 0; return dup2(a, b); }
 
 ssize_t hdr_write(int fd, const void *b, size_t n) {
   if (!n || !is_tty(fd)) return write(fd, b, n);
@@ -150,4 +162,5 @@ __attribute__((destructor)) static void hdr_fini(void) {
 }
 
 #define IP(f) __attribute__((used, section("__DATA,__interpose"))) static const void *_i_##f[2] = {(void *)(uintptr_t)hdr_##f, (void *)(uintptr_t)f};
-IP(write) IP(writev) IP(close)
+#define IP2(h, o) __attribute__((used, section("__DATA,__interpose"))) static const void *_i_##h[2] = {(void *)(uintptr_t)h, (void *)(uintptr_t)o};
+IP(write) IP(writev) IP(close) IP(dup2) IP2(hdr_close_nc, close_nocancel)
