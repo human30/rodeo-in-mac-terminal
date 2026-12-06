@@ -1,9 +1,15 @@
 #!/bin/sh
 set -eu
-[ $# -gt 1 ]&&[ "$1" = --debug ]&&{ export HDR_DEBUG=$2;shift 2;}
-[ "${1-}" = -- ]&&{ shift;[ $# -gt 0 ]||exit 2;}||set -- rodeo ${1+"$@"}
-[ -t 0 ]||{ echo TTY>&2;exit 2;}
-command -v "$1">/dev/null||exit 127
-d=$(cd "${0%/*}"&&pwd);p=$d/libhdr.dylib;[ -f "$p" ]||p=$d/../lib/libhdr.dylib
-D=${DYLD_INSERT_LIBRARIES-};export DYLD_INSERT_LIBRARIES=$p${D:+:$D}
+if [ "${1-}" = -- ]; then
+  shift
+  [ $# -gt 0 ] || { echo "usage: hdr [rodeo args...] | hdr -- <cmd>" >&2; exit 2; }
+else
+  set -- rodeo ${1+"$@"}
+fi
+[ -t 0 ] || { echo "hdr: TTY required" >&2; exit 2; }
+command -v "$1" >/dev/null || { echo "hdr: '$1' not found" >&2; exit 127; }
+d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+p="$d/libhdr.dylib"
+[ -f "$p" ] || p="$d/../lib/libhdr.dylib"
+export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
 exec "$@"
