@@ -23,7 +23,21 @@ if [ "$(uname -s)" = Darwin ]; then
   # Exercise a clean install, leaving the user's build directory alone.
   mkdir "$d/src"
   cp Makefile hdr libhdr.c "$d/src/"
-  make -s -C "$d/src" install PREFIX="$d" CFLAGS="-O3 -Wall -Wextra -Werror"
+  # Exercise the ordinary-copy fallback, then upgrade it in place. The
+  # compressed file must still be the exact signed Mach-O produced by clang.
+  make -s -C "$d/src" install PREFIX="$d" DITTO=false CC="cc -Wall -Wextra -Werror"
+  cmp "$d/src/build/libhdr.dylib" "$d/lib/libhdr.dylib"
+  # A copy command that reports success without writing the file must not
+  # destroy the previously working installation.
+  if make -s -C "$d/src" install PREFIX="$d" DITTO=true >"$d/short-copy.log" 2>&1; then
+    echo "Accepted a truncated library" >&2
+    exit 1
+  fi
+  cmp "$d/src/build/libhdr.dylib" "$d/lib/libhdr.dylib"
+  make -s -C "$d/src" install PREFIX="$d"
+  cmp "$d/src/build/libhdr.dylib" "$d/lib/libhdr.dylib"
+  cmp "$d/src/build/hdr" "$d/bin/hdr"
+  if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict "$d/lib/libhdr.dylib"; fi
   mv "$d/lib/libhdr.dylib" "$d/libhdr.dylib"
   if otool -L "$d/libhdr.dylib" | grep -Eq '(ApplicationServices|CoreFoundation)\.framework/'; then
     echo "Clipboard frameworks should only load on the first copy" >&2
@@ -42,6 +56,7 @@ python3 - "$d" <<'PY'
 import errno, os, pathlib, pty, select, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 hdr = root / "bin/hdr"
+zsh_helper = pathlib.Path("hdr-fast.zsh").resolve()
 if sys.platform == "darwin":
     expected = b"#!/bin/dash" if os.access("/bin/dash", os.X_OK) else b"#!/bin/sh"
     assert hdr.read_bytes().splitlines()[0] == expected
@@ -93,6 +108,18 @@ for base in (root / "lib", root / "bin"):
     check(["one two"], 0, "<one two>" + str(path))
     if sys.platform == "darwin":
         probe()
+        # Run two commands in the same shell. A function must never exec
+        # over its caller or leave injection enabled for a later command.
+        script = '''
+            source "$1" || exit 1
+            hdr "" "one two" || exit 2
+            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 3
+            hdr -- "$2" "안녕" || exit 4
+            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 5
+        '''
+        run = subprocess.run(["/bin/zsh", "-fc", script, "zsh", zsh_helper, rodeo],
+                             stdin=slave, capture_output=True, text=True, timeout=5, check=True)
+        assert run.stdout == f"<><one two>{path}<안녕>{path}", run.stdout
 link = root / "custom path" / "hdr"
 link.parent.mkdir()
 link.symlink_to("../bin/hdr")
