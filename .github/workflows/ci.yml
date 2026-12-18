@@ -22,12 +22,14 @@ jobs:
           persist-credentials: false
       - name: Build and run tests
         run: ./tests/run.sh
+      - name: Verify the scalar parser without vector instructions
+        run: ./tests/run.sh -DHDR_SCALAR
       - name: Check the native library with Clang
         if: runner.os == 'macOS'
         run: clang --analyze -Xanalyzer -analyzer-output=text -Xanalyzer -analyzer-werror libhdr.c
       - name: Check memory and undefined behavior
         if: runner.os == 'macOS'
-        run: ./tests/run.sh -fsanitize=address,undefined -fno-omit-frame-pointer
+        run: ./tests/run.sh -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
       - name: Check concurrent writes and clipboard work
         if: runner.os == 'macOS'
         run: ./tests/run.sh -fsanitize=thread -fno-omit-frame-pointer

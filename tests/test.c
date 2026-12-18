@@ -29,8 +29,10 @@ typedef pthread_mutex_t os_unfair_lock;
 typedef int dispatch_queue_t;
 #define dispatch_queue_create(label, attr) 1
 static void (*job)(void *);
+static int scheduled;
 static void dispatch_async_f(int queue, void *ctx, void (*fn)(void *)) {
   assert(queue && !ctx && !job);
+  scheduled++;
   job = fn;
 }
 static void run_job(void) {
@@ -46,7 +48,8 @@ static void dispatch_sync_f(int queue, void *ctx, void (*fn)(void *)) {
 }
 typedef long CFIndex;
 typedef char *CFDataRef;
-static int live, created;
+static int live, created, transferred;
+static size_t last_size;
 static CFDataRef CFDataCreate(void *a, const unsigned char *p, CFIndex n) {
   assert(!a && n > 0);
   char *copy = malloc(n + 1);
@@ -55,13 +58,26 @@ static CFDataRef CFDataCreate(void *a, const unsigned char *p, CFIndex n) {
   copy[n] = 0;
   live++;
   created++;
+  last_size = (size_t)n;
   return copy;
+}
+#define kCFAllocatorMalloc ((void *)1)
+static CFDataRef CFDataCreateWithBytesNoCopy(void *a, unsigned char *p, CFIndex n, void *allocator) {
+  assert(!a && allocator == kCFAllocatorMalloc && n > 0);
+  live++;
+  created++;
+  transferred++;
+  last_size = (size_t)n;
+  return (char *)p;
 }
 static void CFRelease(CFDataRef data) { free(data); live--; }
 static char clipboard[64];
 static void paste(CFDataRef data) {
-  assert(strlen(data) < sizeof clipboard);
-  strcpy(clipboard, data);
+  // Large binary payloads are checked via pending before the worker runs.
+  if (last_size < sizeof clipboard) {
+    memcpy(clipboard, data, last_size);
+    clipboard[last_size] = 0;
+  }
 }
 
 static int inject, calls, interrupted, short_write;
@@ -92,15 +108,44 @@ static ssize_t write_nocancel(int fd, const void *buf, size_t n) {
   return test_write(fd, buf, n);
 }
 #define close_nocancel close
-#define writev_nocancel writev
+static int vector_calls;
+static ssize_t writev_nocancel(int fd, const struct iovec *v, int count) {
+  vector_calls++;
+  if (quota < 0) return writev(fd, v, count);
+  if (quota == 0) { errno = EAGAIN; return -1; }
+  struct iovec clipped[IOV_MAX];
+  size_t remaining = (size_t)quota;
+  int i = 0;
+  for (; i < count && remaining; i++) {
+    clipped[i] = v[i];
+    if (clipped[i].iov_len > remaining) clipped[i].iov_len = remaining;
+    remaining -= clipped[i].iov_len;
+  }
+  ssize_t r = writev(fd, clipped, i);
+  if (r > 0) quota -= r;
+  return r;
+}
 #include <sys/stat.h>
 static int stats;
 static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); }
+static int allocations;
+static void *test_calloc(size_t n, size_t size) {
+  allocations++;
+  return calloc(n, size);
+}
+static void *test_realloc(void *p, size_t n) {
+  allocations++;
+  return realloc(p, n);
+}
+#define calloc test_calloc
+#define realloc test_realloc
 #define write test_write
 #define fstat test_fstat
 #include "../libhdr.c"
 #undef fstat
 #undef write
+#undef calloc
+#undef realloc
 
 #define SEND(fd, text) assert(hdr_write(fd, text, sizeof(text)-1) == (ssize_t)sizeof(text)-1)
 #define HELLO "\033]52;c;aGVsbG8=\007"
@@ -118,6 +163,118 @@ static void expect(int fd, const char *s) {
   assert(poll(&p, 1, 0) == 0);
 }
 
+// A simple prefix oracle checks all length-0..8 strings over the five
+// distinct header bytes and one representative of every other byte.
+static void check_scan(unsigned char *b, size_t n) {
+  size_t expected = 0;
+  while (expected < n) {
+    size_t left = n - expected;
+    if (!memcmp(b + expected, header, left < HLEN ? left : HLEN)) break;
+    expected++;
+  }
+  assert(plain(b, n) == expected);
+  if (n < 8) {
+    for (size_t i = 0; i < sizeof header; i++) {
+      b[n] = header[i];
+      check_scan(b, n + 1);
+    }
+  }
+}
+
+static void scan_boundaries(void) {
+  // Exercise the fast path after a color escape, including unaligned
+  // headers that start in the final two bytes of a 64-byte scan.
+  u8 buf[256];
+  for (size_t i = 1; i < 192; i++) {
+    memset(buf, '5', sizeof buf);
+    buf[0] = 27;
+    assert(plain(buf, sizeof buf) == sizeof buf);
+    memcpy(buf + i, header, HLEN);
+    for (size_t k = 1; k <= HLEN; k++) assert(plain(buf, i+k) == i);
+    assert(plain(buf, sizeof buf) == i);
+    buf[i] = '[';
+    assert(plain(buf, sizeof buf) == sizeof buf);
+  }
+}
+
+// Independent bit-at-a-time reference, including optional padding. A value
+// of zero means that nothing should be submitted to the clipboard.
+static size_t reference(const u8 *src, size_t n, u8 *out) {
+  const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned bits = 0, pad = 0, value = 0;
+  size_t len = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (src[i] == ' ' || (src[i] >= '\t' && src[i] <= '\r')) continue;
+    if (src[i] == '=') { pad++; continue; }
+    const char *found = memchr(alphabet, src[i], 64);
+    if (pad || !found) return 0;
+    value = value << 6 | (unsigned)(found - alphabet);
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out[len++] = (u8)(value >> bits); }
+  }
+  return bits == 6 || (pad && pad != bits / 2) ? 0 : len;
+}
+
+static void check_decode(const u8 *b, size_t n, size_t split_at) {
+  u8 expected[256];
+  size_t len = reference(b, n, expected);
+  Parser p = {0};
+  decode(&p.decoder, (const u8 *)"c;", 2);
+  decode(&p.decoder, b, split_at);
+  decode(&p.decoder, b + split_at, n - split_at);
+  end_osc(&p, true);
+  if (!len) { assert(!job && !live); return; }
+  assert(job && !live && pending.size == len);
+  assert(!memcmp(pending.heap ? pending.heap : pending.small, expected, len));
+  run_job();
+}
+
+static void decoder_cases(int s) {
+  u8 block[192];
+  memset(block, 'A', sizeof block);
+  // Check each possible byte in every lane, including non-ASCII and NUL.
+  for (size_t i = 0; i < 64; i++) {
+    for (int x = 0; x < 256; x++) {
+      block[64 + i] = (u8)x;
+      check_decode(block, sizeof block, 0);
+    }
+    block[64 + i] = 'A';
+  }
+  for (size_t i = 0; i < sizeof block; i++) {
+    block[i] = (i % 3 == 0 ? 27 : i % 3 == 1 ? 24 : 26);
+    assert(osc_span(block, sizeof block) == i);
+    block[i] = 'A';
+  }
+  for (size_t i = 0; i < sizeof block; i++) block[i] = (u8)"a9Z/+1cX"[i % 8];
+  block[66] = '\n';
+  block[133] = ' ';
+  block[190] = block[191] = '=';
+  // Two spaces leave 188 alphabet bytes, so test both omitted and
+  // explicitly padded endings after inserting two more alphabet bytes.
+  for (size_t i = 0; i <= sizeof block; i++) {
+    if (i <= 190) check_decode(block, 190, i);
+    block[66] = 'x';
+    block[133] = 'Y';
+    check_decode(block, sizeof block, i);
+    block[66] = '\n';
+    block[133] = ' ';
+  }
+  int before = transferred;
+  static u8 huge[LIMIT];
+  memset(huge, 'A', sizeof huge);
+  SEND(s, "\033]52;c;");
+  assert(hdr_write(s, huge, LIMIT-2) == LIMIT-2);
+  SEND(s, "\007");
+  assert(pending.heap && pending.size == (LIMIT-2)*6/8);
+  for (size_t i = 0; i < pending.size; i++) assert(pending.heap[i] == 0);
+  run_job();
+  assert(transferred == before+1 && last_size == (LIMIT-2)*6/8);
+  SEND(s, "\033]52;c;");
+  assert(hdr_write(s, huge, LIMIT-1) == LIMIT-1);
+  SEND(s, "\007");
+  assert(!live && !job && !active);
+}
+
 static void split(int m, int s) {
   const char text[] = "a\033]5x" HELLO LINK "\033]52;c; Y W I \033\\b";
   const size_t len = sizeof text - 1;
@@ -125,7 +282,7 @@ static void split(int m, int s) {
     struct iovec v[] = {{(void *)text,i},{NULL,0},{(void *)(text+i),len-i}};
     assert(hdr_writev(s, v, 3) == (ssize_t)len);
     expect(m, "a\033]5x" LINK "b");
-    assert(live == 1);
+    assert(job && pending.size && !live);
     run_job();
     assert(!strcmp(clipboard,"ab") && !live);
   }
@@ -133,20 +290,24 @@ static void split(int m, int s) {
   expect(m, "a\033]5x" LINK "b");
   run_job();
   assert(!strcmp(clipboard,"ab"));
+  int before_allocations = allocations, before_data = created;
   for (int i = 0; i < 1000; i++) {
     SEND(s, HELLO);
-    assert(live == 1);
+    SEND(s, QUERY);
+    assert(job && pending.size && !live);
   }
+  assert(created == before_data);
+  assert(allocations == before_allocations); // no parser or body allocations
   run_job();
-  assert(!strcmp(clipboard, "hello") && live == 0);
-  int before = created;
+  assert(!strcmp(clipboard, "hello") && live == 0 && created == before_data+1);
+  int before = scheduled;
   SEND(s, "\033]52;c;===\007\033]52;c;aA=A\007\033]52;c;YQ=\007\033]52;c;?\007\033]52;c;\007");
   SEND(s, "\033]52;c;");
   static char huge[1<<22];
   memset(huge, 'A', sizeof huge);
   assert(hdr_write(s, huge, sizeof huge) == sizeof huge);
   SEND(s, "\007ok");
-  assert(created == before);
+  assert(scheduled == before);
   expect(m, "ok");
   calls = stats = 0;
   SEND(s, LINK);
@@ -161,7 +322,7 @@ static void split(int m, int s) {
 }
 
 static void interrupted_sequences(int m, int s) {
-  int before = created;
+  int before = scheduled;
   // CAN and SUB must stop consuming ordinary output, even across writes.
   SEND(s, "\033]52;c;YQ==");
   SEND(s, "\030after CAN\033]52;c;YWJj\032after SUB");
@@ -174,7 +335,7 @@ static void interrupted_sequences(int m, int s) {
   static char batch[65536 * (sizeof(QUERY) - 1)];
   for (size_t i = 0; i < sizeof batch; i += n) memcpy(batch + i, QUERY, n);
   assert(hdr_write(s, batch, sizeof batch) == sizeof batch);
-  assert(created == before && !job && !active);
+  assert(scheduled == before && !job && !active);
   SEND(s, HELLO "ok");
   expect(m, "ok");
   run_job();
@@ -184,14 +345,14 @@ static void interrupted_sequences(int m, int s) {
 static void invalid_writes(int m, int s) {
   int rd = open(ttyname(s), O_RDONLY | O_NOCTTY);
   assert(rd >= 0);
-  int before = created;
+  int before = scheduled;
   assert(hdr_write(rd, HELLO, sizeof(HELLO)-1) == -1 && errno == EBADF);
   SEND(s, "\033]5");
   struct iovec tail = {"2;c;YQ==\007", 9};
   assert(hdr_writev(rd, &tail, 1) == -1 && errno == EBADF);
   SEND(s, "2;c;?\007");
   assert(!hdr_close(rd));
-  assert(created == before && !job && !active);
+  assert(scheduled == before && !job && !active);
   expect(m, "");
 
   // Leave invalid buffers to the kernel. Never dereference them in the filter.
@@ -210,8 +371,25 @@ static void invalid_writes(int m, int s) {
 static void partial(int m, int s) {
   const char text[] = "abc" HELLO "DEF";
   size_t len = sizeof text - 1;
+  struct iovec grouped[] = {{"a",1}, {NULL,0}, {"bc",2}, {HELLO,sizeof(HELLO)-1},
+                            {"D",1}, {"EF",2}};
   for (int i = 0; i <= 6; i++) {
-    int before = created;
+    int before = scheduled;
+    vector_calls = 0;
+    quota = i;
+    ssize_t r = hdr_writev_nc(s, grouped, 6);
+    assert(vector_calls == (i >= 3 ? 2 : 1));
+    if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
+    assert(r == i + (i >= 3 ? (ssize_t)sizeof(HELLO)-1 : 0));
+    assert(scheduled == before + (i >= 3));
+    quota = -1;
+    assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
+    expect(m, "abcDEF");
+    assert(scheduled == before + 1);
+    run_job();
+  }
+  for (int i = 0; i <= 6; i++) {
+    int before = scheduled;
     quota = i;
     ssize_t r = hdr_write(s, text, len);
     if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
@@ -219,7 +397,7 @@ static void partial(int m, int s) {
     quota = -1;
     assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
     expect(m, "abcDEF");
-    assert(created == before + 1);
+    assert(scheduled == before + 1);
     run_job();
   }
   SEND(s, "\033]5");
@@ -244,7 +422,7 @@ static void nonblocking(int m, int s) {
   assert(flags >= 0 && !fcntl(s,F_SETFL,flags|O_NONBLOCK));
   static char buf[256*1024];
   memset(buf,'X',sizeof buf);
-  int before = created;
+  int before = scheduled;
   struct iovec v[] = {{HELLO,sizeof(HELLO)-1},{buf,sizeof buf}};
   ssize_t r = hdr_writev(s,v,2);
   assert(r > (ssize_t)sizeof(HELLO)-1 && r < (ssize_t)sizeof buf);
@@ -266,7 +444,7 @@ static void nonblocking(int m, int s) {
     }
   }
   assert(!fcntl(s,F_SETFL,flags));
-  assert(created == before+1);
+  assert(scheduled == before+1);
   run_job();
   assert(!strcmp(clipboard,"hello"));
 }
@@ -393,8 +571,12 @@ static void terminals(int m, int s) {
 
 int main(void) {
   alarm(15);
+  unsigned char input[8];
+  check_scan(input, 0);
+  scan_boundaries();
   int m,s;
   assert(!openpty(&m,&s,NULL,NULL,NULL));
+  decoder_cases(s);
   partial(m,s);
   nonblocking(m,s);
   split(m,s);

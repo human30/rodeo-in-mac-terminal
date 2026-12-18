@@ -1,6 +1,7 @@
 #ifndef HDR_TEST
 #include <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <os/lock.h>
 #endif
 #include <errno.h>
@@ -16,6 +17,10 @@
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(HDR_SCALAR)
+#include <arm_neon.h>
+#define HDR_NEON 1
+#endif
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -44,74 +49,266 @@ static pthread_key_t inside_key;
 static bool inside(void) { return pthread_getspecific(inside_key) != NULL; }
 static void set_inside(bool on) { pthread_setspecific(inside_key, on ? (void *)1 : NULL); }
 static dispatch_queue_t pbq;
-static CFDataRef pending;
+typedef struct {
+  size_t size;
+  u8 *heap;
+  u8 small[48];
+} ClipboardItem;
+static ClipboardItem pending;
 
+// The launcher only needs libSystem. Load the public clipboard frameworks
+// once on the first accepted copy, never for ordinary output or queries.
 #ifndef HDR_TEST
+static struct {
+  __typeof__(&CFDataCreate) copy;
+  __typeof__(&CFDataCreateWithBytesNoCopy) adopt;
+  __typeof__(&CFRelease) release;
+  __typeof__(&PasteboardCreate) create;
+  __typeof__(&PasteboardSynchronize) sync;
+  __typeof__(&PasteboardClear) clear;
+  __typeof__(&PasteboardPutItemFlavor) put;
+  CFAllocatorRef allocator;
+  CFStringRef name, text;
+  bool ready;
+} api;
+
+static void load_clipboard(void *ctx) {
+  (void)ctx;
+  void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                    RTLD_LAZY | RTLD_LOCAL);
+  void *app = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                     RTLD_LAZY | RTLD_LOCAL);
+  if (!cf || !app) return;
+  api.copy = dlsym(cf, "CFDataCreate");
+  api.adopt = dlsym(cf, "CFDataCreateWithBytesNoCopy");
+  api.release = dlsym(cf, "CFRelease");
+  api.create = dlsym(app, "PasteboardCreate");
+  api.sync = dlsym(app, "PasteboardSynchronize");
+  api.clear = dlsym(app, "PasteboardClear");
+  api.put = dlsym(app, "PasteboardPutItemFlavor");
+  __typeof__(&CFStringCreateWithCString) string = dlsym(cf, "CFStringCreateWithCString");
+  const CFAllocatorRef *allocator = dlsym(cf, "kCFAllocatorMalloc");
+  if (!api.copy || !api.release || !api.create || !api.sync || !api.clear || !api.put || !string)
+    return;
+  if (allocator) api.allocator = *allocator;
+#ifdef HDR_PRIVATE_BOARD
+  api.name = kPasteboardUniqueName;
+#else
+  // kPasteboardClipboard is a CFSTR literal, which would force an eager link.
+  api.name = string(NULL, "com.apple.pasteboard.clipboard", kCFStringEncodingASCII);
+  if (!api.name) return;
+#endif
+  api.text = string(NULL, "public.utf8-plain-text", kCFStringEncodingASCII);
+  api.ready = api.text != NULL;
+}
+
+static PasteboardRef board;
 static void paste(CFDataRef data) {
-  static PasteboardRef pb;
   for (int attempt = 0; attempt < 2; attempt++) {
-    if (!pb && PasteboardCreate(kPasteboardClipboard, &pb) != noErr) {
-      pb = NULL;
+    if (!board && api.create(api.name, &board) != noErr) {
+      board = NULL;
       continue;
     }
-    PasteboardSynchronize(pb);
-    if (PasteboardClear(pb) == noErr &&
-        PasteboardPutItemFlavor(pb, (PasteboardItemID)1,
-                                CFSTR("public.utf8-plain-text"), data, 0) == noErr)
+    api.sync(board);
+    if (api.clear(board) == noErr &&
+        api.put(board, (PasteboardItemID)1, api.text, data, 0) == noErr)
       return;
-    CFRelease(pb);
-    pb = NULL;
+    api.release(board);
+    board = NULL;
   }
 }
+#else
+static const struct {
+  __typeof__(&CFDataCreate) copy;
+  __typeof__(&CFDataCreateWithBytesNoCopy) adopt;
+  __typeof__(&CFRelease) release;
+  void *allocator;
+} api = { CFDataCreate, CFDataCreateWithBytesNoCopy, CFRelease, kCFAllocatorMalloc };
 #endif
 
 // Only the transition from empty to full schedules a job. While the worker
 // owns one item, subsequent copies can replace the single waiting item.
 static void copy_one(void *ctx) {
   (void)ctx;
+  bool nested = inside();
+  set_inside(true);
   os_unfair_lock_lock(&mu);
-  CFDataRef data = pending;
-  pending = NULL;
+  ClipboardItem item = pending;
+  pending = (ClipboardItem){0};
   os_unfair_lock_unlock(&mu);
-  paste(data);
-  CFRelease(data);
-}
 
-static int base64(u8 c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  return c == '+' ? 62 : c == '/' ? 63 : -1;
-}
-
-static void osc_done(u8 *body, size_t len) {
-  u8 *sep = len ? memchr(body, ';', len) : NULL;
-  if (!sep) return;
-  u8 *out = sep + 1, *q = out;
-  unsigned acc = 0, bits = 0, pad = 0;
-  for (u8 *p = out; p < body + len; p++) {
-    if (*p == ' ' || (*p >= '\t' && *p <= '\r')) continue;
-    if (*p == '=') { pad++; continue; }
-    int v = base64(*p);
-    if (pad || v < 0) return;
-    acc = (acc << 6) | (unsigned)v;
-    bits += 6;
-    if (bits >= 8) { bits -= 8; *q++ = (u8)(acc >> bits); }
+  // Framework initialization and CFData creation belong to the worker.
+  // Items replaced while pending never need either operation.
+#ifndef HDR_TEST
+  static dispatch_once_t once;
+  dispatch_once_f(&once, NULL, load_clipboard);
+  if (!api.ready) {
+    free(item.heap);
+    set_inside(nested);
+    return;
   }
-  if (q == out || bits == 6 || (pad && pad != bits / 2)) return;
+#endif
+  CFDataRef data;
+  if (item.heap && api.adopt && api.allocator) {
+    data = api.adopt(NULL, item.heap, (CFIndex)item.size, api.allocator);
+    if (data) item.heap = NULL;
+  } else {
+    data = api.copy(NULL, item.heap ? item.heap : item.small, (CFIndex)item.size);
+  }
+  free(item.heap);
+  if (data) {
+    paste(data);
+    api.release(data);
+  }
+  set_inside(nested);
+}
 
-  CFDataRef data = CFDataCreate(NULL, out, (CFIndex)(q - out));
-  if (!data) return;
+// Values are one-based so zero can mark every non-alphabet byte.
+static const u8 sextet[256] = {
+  ['+'] = 63, ['/'] = 64, ['0'] = 53,54,55,56,57,58,59,60,61,62,
+  ['A'] = 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,
+  ['a'] = 27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52
+};
+
+typedef struct {
+  size_t seen, used, cap;
+  unsigned acc, bits, pad;
+  bool value, invalid;
+  u8 *heap;
+  u8 small[sizeof pending.small];
+} Decoder;
+
+static void discard(Decoder *d) {
+  free(d->heap);
+  d->heap = NULL;
+  d->invalid = true;
+}
+
+// Only decoded bytes survive across writes. Keep short strings inline, and
+// give the final buffer directly to CFData for larger clipboard items.
+static u8 *reserve(Decoder *d, size_t need) {
+  if (!d->heap && need <= sizeof d->small) return d->small;
+  if (need > d->cap) {
+    size_t cap = d->cap * 2;
+    if (cap < need) cap = need;
+    if (cap > LIMIT / 4 * 3) cap = LIMIT / 4 * 3;
+    bool was_inline = !d->heap;
+    u8 *mem = realloc(d->heap, cap);
+    if (!mem) return NULL;
+    if (was_inline) memcpy(mem, d->small, d->used);
+    d->heap = mem;
+    d->cap = cap;
+  }
+  return d->heap;
+}
+
+static bool whitespace(u8 c) {
+  return c == ' ' || (c >= '\t' && c <= '\r');
+}
+
+#ifdef HDR_NEON
+// Deinterleave sixteen complete Base64 quanta. A lookup outside ASCII
+// yields zero, which subtracts to 255 just like an invalid ASCII byte.
+static size_t decode_blocks(const u8 *src, size_t n, u8 *dst) {
+  const uint8x16x4_t low = vld1q_u8_x4(sextet);
+  const uint8x16x4_t high = vld1q_u8_x4(sextet + 64);
+  size_t i = 0;
+  for (; n - i >= 64; i += 64) {
+    uint8x16x4_t v = vld4q_u8(src + i);
+    uint8x16_t check = vdupq_n_u8(0);
+    for (int j = 0; j < 4; j++) {
+      uint8x16_t x = v.val[j];
+      uint8x16_t value = vqtbx4q_u8(vqtbl4q_u8(low, x), high, vsubq_u8(x, vdupq_n_u8(64)));
+      v.val[j] = vsubq_u8(value, vdupq_n_u8(1));
+      check = vorrq_u8(check, v.val[j]);
+    }
+    if (vmaxvq_u8(check) > 63) break; // Scalar path handles whitespace and padding.
+    uint8x16x3_t bytes = {{
+      vorrq_u8(vshlq_n_u8(v.val[0], 2), vshrq_n_u8(v.val[1], 4)),
+      vorrq_u8(vshlq_n_u8(v.val[1], 4), vshrq_n_u8(v.val[2], 2)),
+      vorrq_u8(vshlq_n_u8(v.val[2], 6), v.val[3])
+    }};
+    vst3q_u8(dst, bytes);
+    dst += 48;
+  }
+  return i;
+}
+#endif
+
+static void decode(Decoder *d, const u8 *src, size_t n) {
+  if (!n || d->invalid) return;
+  if (n > LIMIT - d->seen) { discard(d); return; }
+  d->seen += n;
+  const u8 *end = src + n;
+  if (!d->value) {
+    const u8 *sep = memchr(src, ';', n);
+    if (!sep) return;
+    d->value = true;
+    src = sep + 1;
+  }
+  while (src < end && whitespace(*src)) src++;
+  if (src == end) return;
+  if (!sextet[*src] && *src != '=') { discard(d); return; }
+  // At most three output bytes per four input bytes, including carry.
+  size_t need = d->used + (d->bits + 6 * (size_t)(end - src)) / 8;
+  u8 *out = reserve(d, need);
+  if (!out) { discard(d); return; }
+  u8 *q = out + d->used;
+  while (src < end) {
+    if (!d->bits && !d->pad) {
+#ifdef HDR_NEON
+      if (end - src >= 64) {
+        size_t consumed = decode_blocks(src, (size_t)(end - src), q);
+        src += consumed;
+        q += consumed / 4 * 3;
+      }
+#endif
+      while (end - src >= 4) {
+        unsigned a = sextet[src[0]] - 1u, b = sextet[src[1]] - 1u;
+        unsigned c = sextet[src[2]] - 1u, e = sextet[src[3]] - 1u;
+        if ((a | b | c | e) > 63) break;
+        *q++ = (u8)(a << 2 | b >> 4);
+        *q++ = (u8)(b << 4 | c >> 2);
+        *q++ = (u8)(c << 6 | e);
+        src += 4;
+      }
+      if (src == end) break;
+    }
+    u8 ch = *src++;
+    if (whitespace(ch)) continue;
+    if (ch == '=' && ++d->pad <= 2) continue;
+    if (d->pad || !sextet[ch]) { discard(d); return; }
+    d->acc = (d->acc << 6) | (sextet[ch] - 1u);
+    d->bits += 6;
+    if (d->bits >= 8) {
+      d->bits -= 8;
+      *q++ = (u8)(d->acc >> d->bits);
+    }
+  }
+  d->used = (size_t)(q - out);
+}
+
+static void enqueue(Decoder *d) {
+  if (!d->used || d->invalid || d->bits == 6 || (d->pad && d->pad != d->bits / 2))
+    return;
+  u8 *replaced = NULL;
   os_unfair_lock_lock(&mu);
   if (owner && !pbq) pbq = dispatch_queue_create("hdr", NULL);
   if (owner && pbq) {
-    CFDataRef old = pending;
-    pending = data;
-    data = old;
-    if (!old) dispatch_async_f(pbq, NULL, copy_one);
+    bool schedule = !pending.size;
+    replaced = pending.heap;
+    pending.size = d->used;
+    if (d->used <= sizeof pending.small) {
+      memcpy(pending.small, d->heap ? d->heap : d->small, d->used);
+      pending.heap = NULL;
+    } else {
+      pending.heap = d->heap;
+      d->heap = NULL;
+    }
+    if (schedule) dispatch_async_f(pbq, NULL, copy_one);
   }
   os_unfair_lock_unlock(&mu);
-  if (data) CFRelease(data);
+  free(replaced);
 }
 
 // Only incomplete sequences need state across calls. Descriptor numbers
@@ -123,16 +320,20 @@ typedef struct Parser {
   unsigned users;
   _Atomic int fd;
   size_t matched, sent;
-  bool osc, escaped, overflow;
-  u8 *body;
-  size_t len, cap;
+  bool osc, escaped;
+  Decoder decoder;
 } Parser;
 
 static Parser *parsers;
 static _Atomic bool active;
+// One terminal is the usual case. Reuse its empty parser and mutex, never
+// the device identity, open descriptor, or any clipboard payload.
+static Parser primary;
+static bool primary_ready;
 
 #ifdef __APPLE__
-static dev_t tty_alias = (dev_t)-1;
+// Set the fallback at startup so the writable globals can all be zero-fill.
+static dev_t tty_alias;
 #endif
 
 static bool character_device(int fd, dev_t *device) {
@@ -162,38 +363,80 @@ static bool terminal(int fd, dev_t *device) {
   return true;
 }
 
+#if (defined(HDR_NEON) || defined(__SSE2__)) && !defined(HDR_SCALAR)
+#define HDR_VECTOR_SCAN 1
+typedef u8 Bytes16 __attribute__((vector_size(16)));
+
+static inline Bytes16 possible_headers(const u8 *s) {
+  Bytes16 second, third;
+  memcpy(&second, s + 1, sizeof second);
+  memcpy(&third, s + 2, sizeof third);
+  return (Bytes16)((second == ']') & (third == '5'));
+}
+#endif
+
 // Return the length of the contiguous pass-through span, including OSC 0/8
 // and other escapes. Only a complete header or its trailing prefix can stop it.
 static size_t plain(const u8 *b, size_t n) {
-  for (size_t i = 0; i < n; ) {
-    const u8 *esc = memchr(b + i, 27, n - i);
+  if (!n) return 0;
+  const u8 *end = b + n, *cursor = b;
+  while (cursor < end) {
+    const u8 *esc = memchr(cursor, 27, (size_t)(end - cursor));
     if (!esc) break;
-    i = (size_t)(esc - b);
-    if (!memcmp(esc, header, n - i < HLEN ? n - i : HLEN)) return i;
-    i++;
+    size_t rest = (size_t)(end - esc);
+    if (rest < HLEN) {
+      if (!memcmp(esc, header, rest)) return (size_t)(esc - b);
+      cursor = esc + 1;
+      continue;
+    }
+    if (!memcmp(esc + 1, "]52;", 4)) return (size_t)(esc - b);
+    cursor = esc + 1;
+#ifdef HDR_VECTOR_SCAN
+    // Color parameters and timestamps can both contain many '5' bytes.
+    // Check 64 possible starts together, leaving two bytes for a split
+    // prefix. Any candidate is verified by the exact search above.
+    while (end - cursor >= 66) {
+      Bytes16 candidates = possible_headers(cursor) | possible_headers(cursor + 16) |
+                           possible_headers(cursor + 32) | possible_headers(cursor + 48);
+      uint64_t words[2];
+      memcpy(words, &candidates, sizeof words);
+      if (words[0] | words[1]) break;
+      cursor += 64;
+    }
+#else
+    // A header needs a '5' at offset two. Preserve shorter trailing prefixes.
+    const u8 *five = memchr(cursor + 2, '5', rest - 3);
+    cursor = (five ? five : end) - 2;
+#endif
   }
   return n;
 }
 
-static void append(Parser *p, const u8 *b, size_t n) {
-  if (p->overflow || !n) return;
-  if (n > LIMIT - p->len) { p->overflow = true; return; }
-  size_t need = p->len + n;
-  if (need > p->cap) {
-    size_t cap = need > LIMIT / 2 ? LIMIT : need * 2;
-    u8 *body = realloc(p->body, cap);
-    if (!body) { p->overflow = true; return; }
-    p->body = body;
-    p->cap = cap;
-  }
-  memcpy(p->body + p->len, b, n);
-  p->len = need;
+static void end_osc(Parser *p, bool commit) {
+  if (commit) enqueue(&p->decoder);
+  free(p->decoder.heap);
+  p->decoder = (Decoder){0};
+  p->osc = p->escaped = false;
 }
 
-static void end_osc(Parser *p, bool commit) {
-  if (commit && !p->overflow) osc_done(p->body, p->len);
-  p->osc = p->escaped = p->overflow = false;
-  p->len = 0;
+// BEL, ESC, CAN and SUB are all below 32. Skip blocks that cannot contain
+// any of them, then stop at the exact byte even for wrapped Base64.
+static size_t osc_span(const u8 *s, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+#ifdef HDR_NEON
+    if (n - i >= 64) {
+      uint8x16x4_t v = vld1q_u8_x4(s + i);
+      uint8x16_t a = vminq_u8(v.val[0], v.val[1]);
+      uint8x16_t b = vminq_u8(v.val[2], v.val[3]);
+      if (vminvq_u8(vminq_u8(a, b)) >= 32) { i += 64; continue; }
+    }
+#endif
+    size_t end = n - i > 64 ? i + 64 : n;
+    for (; i < end; i++)
+      if (s[i] == 7 || s[i] == 27 || s[i] == 24 || s[i] == 26) return i;
+  }
+  return n;
 }
 
 // Commit input in order. A short write never consumes the rest of the span
@@ -211,9 +454,9 @@ static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, write_fn emit) {
     if (p->osc) {
       // Stop at the first control byte in one pass. Searching the entire
       // remaining buffer for BEL on each ST-terminated OSC was quadratic.
-      size_t start = i;
-      while (i < n && b[i] != 7 && b[i] != 27 && b[i] != 24 && b[i] != 26) i++;
-      append(p, b + start, i - start);
+      size_t span = osc_span(b + i, n - i);
+      decode(&p->decoder, b + i, span);
+      i += span;
       if (i < n) {
         if (b[i] == 27) p->escaped = true;
         else end_osc(p, b[i] == 7); // BEL commits, CAN and SUB cancel
@@ -240,15 +483,22 @@ static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, write_fn emit) {
       i += (size_t)w;
       if ((size_t)w < k) break;
     }
-    if (i < n) { p->matched = 1; i++; }
+    // plain stopped at either the whole header or a trailing prefix.
+    if (n - i < HLEN) {
+      p->matched = n - i;
+      i = n;
+    } else {
+      p->osc = true;
+      i += HLEN;
+    }
   }
   return (ssize_t)i;
 }
 
 static void free_parser(Parser *p) {
   pthread_mutex_destroy(&p->io);
-  free(p->body);
-  free(p);
+  free(p->decoder.heap);
+  if (p != &primary) free(p);
 }
 
 // Writes look up the terminal (fd = -1); descriptor changes look up the
@@ -260,8 +510,12 @@ static Parser *acquire_parser(dev_t device, int fd, bool create) {
     for (p = parsers; p; p = p->next)
       if (fd < 0 ? p->device == device : p->fd == fd) break;
     if (!p && create) {
-      p = calloc(1, sizeof *p);
-      if (p && pthread_mutex_init(&p->io, NULL)) { free(p); p = NULL; }
+      if (!parsers && primary_ready) {
+        p = &primary;
+      } else {
+        p = calloc(1, sizeof *p);
+        if (p && pthread_mutex_init(&p->io, NULL)) { free(p); p = NULL; }
+      }
       if (p) {
         p->device = device;
         p->fd = -1;
@@ -288,23 +542,43 @@ static void release_parser(void *ctx) {
     *slot = p->next;
     active = parsers != NULL;
   }
+  // While running, primary is immediately reusable after mu is released.
+  bool dispose = retire && (p != &primary || !owner);
   pthread_mutex_unlock(&p->io);
   os_unfair_lock_unlock(&mu);
-  if (retire) free_parser(p);
+  if (dispose) free_parser(p);
 }
 
 // Keep the cleanup scope (a setjmp boundary on glibc) local to the writes.
-static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count, write_fn emit) {
+static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
+                     write_fn emit, writev_fn many) {
   int error;
   ssize_t done;
   pthread_cleanup_push(release_parser, p);
   done = 0;
   p->fd = fd;
   for (int i = 0; i < count; i++) {
-    ssize_t r = feed(p, fd, v[i].iov_base, v[i].iov_len, emit);
+    // Keep adjacent literal vectors together even when the call also
+    // contains an OSC. Stop before any complete or partial header.
+    int end = i;
+    size_t n = 0;
+    if (i + 1 < count && !p->matched && !p->osc) {
+      while (end < count && plain(v[end].iov_base, v[end].iov_len) == v[end].iov_len)
+        n += v[end++].iov_len;
+    }
+    ssize_t r;
+    if (end - i >= 2) {
+      int start = i;
+      i = end - 1;
+      if (!n) continue;
+      r = many(fd, v + start, end - start);
+    } else {
+      n = v[i].iov_len;
+      r = feed(p, fd, v[i].iov_base, n, emit);
+    }
     if (r < 0) { if (!done) done = -1; break; }
     done += r;
-    if ((size_t)r < v[i].iov_len) break;
+    if ((size_t)r < n) break;
   }
   error = errno;
   pthread_cleanup_pop(1);
@@ -317,7 +591,6 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
   int saved = errno;
   if (owner != getpid() || inside() || fd < 0 || !v || count <= 0 || count > IOV_MAX)
     goto direct;
-  set_inside(true);
   // Validate the whole vector before touching payloads. Darwin rejects
   // aggregate lengths above INT_MAX before copying any bytes.
 #ifdef __APPLE__
@@ -328,14 +601,15 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
   size_t total = 0;
   for (int i = 0; i < count; i++) {
     size_t n = v[i].iov_len;
-    if (n > max_write - total || (n && !v[i].iov_base)) goto bypass;
+    if (n > max_write - total || (n && !v[i].iov_base)) goto direct;
     total += n;
   }
   // Plain output with no pending sequence costs no extra system call.
   bool candidate = false;
   for (int i = 0; i < count && !candidate; i++)
     candidate = plain(v[i].iov_base, v[i].iov_len) < v[i].iov_len;
-  if (!total || (!candidate && !active)) goto bypass;
+  if (!total || (!candidate && !active)) goto direct;
+  set_inside(true);
   // Never filter file, socket or pipe payloads. Do not cache fd numbers.
   dev_t device;
   if (!character_device(fd, &device) || !terminal(fd, &device)) goto bypass;
@@ -346,7 +620,7 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
 
   Parser *p = acquire_parser(device, -1, candidate);
   if (!p) goto bypass;
-  ssize_t done = feedv(p, fd, v, count, one);
+  ssize_t done = feedv(p, fd, v, count, one, many);
   int error = errno;
   set_inside(false);
   errno = done < 0 ? error : saved;
@@ -442,9 +716,12 @@ int hdr_dup2(int a, int b) {
 __attribute__((constructor)) static void hdr_init(void) {
 #ifdef __APPLE__
   struct stat st;
-  if (!stat("/dev/tty", &st)) tty_alias = st.st_rdev;
+  tty_alias = stat("/dev/tty", &st) ? (dev_t)-1 : st.st_rdev;
 #endif
-  if (!pthread_key_create(&inside_key, NULL)) owner = getpid();
+  if (!pthread_key_create(&inside_key, NULL)) {
+    primary_ready = pthread_mutex_init(&primary.io, NULL) == 0;
+    owner = getpid();
+  }
 }
 
 static void barrier(void *ctx) { (void)ctx; }
