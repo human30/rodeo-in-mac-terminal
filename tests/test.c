@@ -126,11 +126,24 @@ static ssize_t writev_nocancel(int fd, const struct iovec *v, int count) {
 #include <sys/stat.h>
 static int stats;
 static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); }
+static int allocations;
+static void *test_calloc(size_t n, size_t size) {
+  allocations++;
+  return calloc(n, size);
+}
+static void *test_realloc(void *p, size_t n) {
+  allocations++;
+  return realloc(p, n);
+}
+#define calloc test_calloc
+#define realloc test_realloc
 #define write test_write
 #define fstat test_fstat
 #include "../libhdr.c"
 #undef fstat
 #undef write
+#undef calloc
+#undef realloc
 
 #define SEND(fd, text) assert(hdr_write(fd, text, sizeof(text)-1) == (ssize_t)sizeof(text)-1)
 #define HELLO "\033]52;c;aGVsbG8=\007"
@@ -163,6 +176,22 @@ static void check_scan(unsigned char *b, size_t n) {
       b[n] = header[i];
       check_scan(b, n + 1);
     }
+  }
+}
+
+static void scan_boundaries(void) {
+  // Exercise the fast path after a color escape, including unaligned
+  // headers that start in the final two bytes of a 64-byte scan.
+  u8 buf[256];
+  for (size_t i = 1; i < 192; i++) {
+    memset(buf, '5', sizeof buf);
+    buf[0] = 27;
+    assert(plain(buf, sizeof buf) == sizeof buf);
+    memcpy(buf + i, header, HLEN);
+    for (size_t k = 1; k <= HLEN; k++) assert(plain(buf, i+k) == i);
+    assert(plain(buf, sizeof buf) == i);
+    buf[i] = '[';
+    assert(plain(buf, sizeof buf) == sizeof buf);
   }
 }
 
@@ -257,10 +286,13 @@ static void split(int m, int s) {
   expect(m, "a\033]5x" LINK "b");
   run_job();
   assert(!strcmp(clipboard,"ab"));
+  int before_allocations = allocations;
   for (int i = 0; i < 1000; i++) {
     SEND(s, HELLO);
+    SEND(s, QUERY);
     assert(live == 1);
   }
+  assert(allocations == before_allocations); // no parser or body allocations
   run_job();
   assert(!strcmp(clipboard, "hello") && live == 0);
   int before = created;
@@ -536,6 +568,7 @@ int main(void) {
   alarm(15);
   unsigned char input[8];
   check_scan(input, 0);
+  scan_boundaries();
   int m,s;
   assert(!openpty(&m,&s,NULL,NULL,NULL));
   decoder_cases(s);

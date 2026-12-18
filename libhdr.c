@@ -244,6 +244,10 @@ typedef struct Parser {
 
 static Parser *parsers;
 static _Atomic bool active;
+// One terminal is the usual case. Reuse its empty parser and mutex, never
+// the device identity, open descriptor, or any clipboard payload.
+static Parser primary;
+static bool primary_ready;
 
 #ifdef __APPLE__
 // Set the fallback at startup so the writable globals can all be zero-fill.
@@ -277,6 +281,18 @@ static bool terminal(int fd, dev_t *device) {
   return true;
 }
 
+#if (defined(HDR_NEON) || defined(__SSE2__)) && !defined(HDR_SCALAR)
+#define HDR_VECTOR_SCAN 1
+typedef u8 Bytes16 __attribute__((vector_size(16)));
+
+static inline Bytes16 possible_headers(const u8 *s) {
+  Bytes16 second, third;
+  memcpy(&second, s + 1, sizeof second);
+  memcpy(&third, s + 2, sizeof third);
+  return (Bytes16)((second == ']') & (third == '5'));
+}
+#endif
+
 // Return the length of the contiguous pass-through span, including OSC 0/8
 // and other escapes. Only a complete header or its trailing prefix can stop it.
 static size_t plain(const u8 *b, size_t n) {
@@ -292,20 +308,24 @@ static size_t plain(const u8 *b, size_t n) {
       continue;
     }
     if (!memcmp(esc + 1, "]52;", 4)) return (size_t)(esc - b);
-    // A redraw can contain thousands of color changes and OSC 8 links.
-    // Every other possible header needs a '5' at least three bytes on.
-    const u8 *five = memchr(esc + 3, '5', rest - 3);
-    if (!five) {
-      if (end[-1] == 27) return n - 1;
-      if (end[-2] == 27 && end[-1] == ']') return n - 2;
-      break;
+    cursor = esc + 1;
+#ifdef HDR_VECTOR_SCAN
+    // Color parameters and timestamps can both contain many '5' bytes.
+    // Check 64 possible starts together, leaving two bytes for a split
+    // prefix. Any candidate is verified by the exact search above.
+    while (end - cursor >= 66) {
+      Bytes16 candidates = possible_headers(cursor) | possible_headers(cursor + 16) |
+                           possible_headers(cursor + 32) | possible_headers(cursor + 48);
+      uint64_t words[2];
+      memcpy(words, &candidates, sizeof words);
+      if (words[0] | words[1]) break;
+      cursor += 64;
     }
-    if (five[-2] == 27 && five[-1] == ']') {
-      size_t left = (size_t)(end - five);
-      if (left == 1 || (five[1] == '2' && (left == 2 || five[2] == ';')))
-        return (size_t)(five - b) - 2;
-    }
-    cursor = five + 1;
+#else
+    // A header needs a '5' at offset two. Preserve shorter trailing prefixes.
+    const u8 *five = memchr(cursor + 2, '5', rest - 3);
+    cursor = (five ? five : end) - 2;
+#endif
   }
   return n;
 }
@@ -396,7 +416,7 @@ static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, write_fn emit) {
 static void free_parser(Parser *p) {
   pthread_mutex_destroy(&p->io);
   free(p->decoder.heap);
-  free(p);
+  if (p != &primary) free(p);
 }
 
 // Writes look up the terminal (fd = -1); descriptor changes look up the
@@ -408,8 +428,12 @@ static Parser *acquire_parser(dev_t device, int fd, bool create) {
     for (p = parsers; p; p = p->next)
       if (fd < 0 ? p->device == device : p->fd == fd) break;
     if (!p && create) {
-      p = calloc(1, sizeof *p);
-      if (p && pthread_mutex_init(&p->io, NULL)) { free(p); p = NULL; }
+      if (!parsers && primary_ready) {
+        p = &primary;
+      } else {
+        p = calloc(1, sizeof *p);
+        if (p && pthread_mutex_init(&p->io, NULL)) { free(p); p = NULL; }
+      }
       if (p) {
         p->device = device;
         p->fd = -1;
@@ -436,9 +460,11 @@ static void release_parser(void *ctx) {
     *slot = p->next;
     active = parsers != NULL;
   }
+  // While running, primary is immediately reusable after mu is released.
+  bool dispose = retire && (p != &primary || !owner);
   pthread_mutex_unlock(&p->io);
   os_unfair_lock_unlock(&mu);
-  if (retire) free_parser(p);
+  if (dispose) free_parser(p);
 }
 
 // Keep the cleanup scope (a setjmp boundary on glibc) local to the writes.
@@ -610,7 +636,10 @@ __attribute__((constructor)) static void hdr_init(void) {
   struct stat st;
   tty_alias = stat("/dev/tty", &st) ? (dev_t)-1 : st.st_rdev;
 #endif
-  if (!pthread_key_create(&inside_key, NULL)) owner = getpid();
+  if (!pthread_key_create(&inside_key, NULL)) {
+    primary_ready = pthread_mutex_init(&primary.io, NULL) == 0;
+    owner = getpid();
+  }
 }
 
 static void barrier(void *ctx) { (void)ctx; }
