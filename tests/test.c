@@ -78,8 +78,13 @@ static ssize_t test_write(int fd, const void *buf, size_t n) {
   if (quota > 0 && r > 0) quota -= r;
   return r;
 }
+#include <sys/stat.h>
+static int stats;
+static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); }
 #define write test_write
+#define fstat test_fstat
 #include "../libhdr.c"
+#undef fstat
 #undef write
 
 #define SEND(fd, text) assert(hdr_write(fd, text, sizeof(text)-1) == (ssize_t)sizeof(text)-1)
@@ -127,10 +132,16 @@ static void split(int m, int s) {
   SEND(s, "\007ok");
   assert(created == before);
   expect(m, "ok");
-  calls = 0;
+  calls = stats = 0;
   SEND(s, LINK);
-  assert(calls == 1);
-  expect(m, LINK);
+  SEND(s, "plain");
+  int p[2];
+  assert(!pipe(p));
+  SEND(p[1], "pipe");
+  assert(calls == 3 && stats == 0); // nothing pending: no extra system call
+  expect(m, LINK "plain");
+  expect(p[0], "pipe");
+  close(p[0]); close(p[1]);
 }
 
 static void partial(int m, int s) {
@@ -228,9 +239,16 @@ static void terminals(int m, int s) {
   int p[2];
   assert(!pipe(p));
   SEND(alias,"\033]5");
-  assert(hdr_dup2(p[1],alias)==alias);
+  assert(hdr_dup2(p[1],alias)==alias); // held bytes go out before the swap
+  expect(m,"\033]5");
   SEND(alias,HELLO);
   expect(p[0],HELLO);
+  int held = dup(s);
+  assert(held >= 0);
+  SEND(held,"x\033");
+  expect(m,"x");
+  assert(hdr_close(held) == 0);
+  expect(m,"\033");
   SEND(s,"normal");
   expect(m,"normal");
   int other = dup(s);
@@ -241,11 +259,13 @@ static void terminals(int m, int s) {
   expect(m,"after close");
   SEND(s2,"\033]5");
   assert(dup2(p[1],s2)==s2); // deliberately bypass the hook
+  assert(hdr_close(s2) == 0); // the number now names a pipe: write nothing
+  expect(p[0],"");
   SEND(s,"\033]");
   hdr_fini();
   expect(p[0],"");
   expect(m,"\033]");
-  close(p[0]); close(p[1]); close(alias); close(m2); close(s2);
+  close(p[0]); close(p[1]); close(alias); close(m2);
 }
 
 int main(void) {
