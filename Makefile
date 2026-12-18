@@ -1,6 +1,7 @@
 # The source launcher remains usable as /bin/sh on hosts without dash.
 PREFIX ?= $(HOME)/.local
-CFLAGS ?= -O3
+CFLAGS ?= -O3 -flto
+DITTO ?= /usr/bin/ditto
 
 .PHONY: all install test
 all: build/hdr build/libhdr.dylib
@@ -17,7 +18,17 @@ build/libhdr.dylib: libhdr.c Makefile
 
 install: all
 	install -d "$(PREFIX)/bin" "$(PREFIX)/lib"
-	install -m 755 build/libhdr.dylib "$(PREFIX)/lib/libhdr.dylib"
+	# Cloning skips compression. Stage on the destination volume so rename
+	# preserves it and running processes keep their original mapped file.
+	@set -eu; \
+	tmp=$$(mktemp "$(PREFIX)/lib/.libhdr.XXXXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	if ! "$(DITTO)" --noclone --hfsCompression --noextattr --noacl build/libhdr.dylib "$$tmp"; then \
+		install -m 755 build/libhdr.dylib "$$tmp"; \
+	fi; \
+	cmp build/libhdr.dylib "$$tmp"; \
+	chmod 755 "$$tmp"; \
+	mv -f "$$tmp" "$(PREFIX)/lib/libhdr.dylib"
 	install -m 755 build/hdr "$(PREFIX)/bin/hdr"
 
 test:
