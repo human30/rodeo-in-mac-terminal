@@ -1,6 +1,7 @@
 #ifndef HDR_TEST
 #include <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <os/lock.h>
 #endif
 #include <errno.h>
@@ -50,23 +51,74 @@ static void set_inside(bool on) { pthread_setspecific(inside_key, on ? (void *)1
 static dispatch_queue_t pbq;
 static CFDataRef pending;
 
+// The launcher only needs libSystem. Load the public clipboard frameworks
+// once on the first accepted copy, never for ordinary output or queries.
 #ifndef HDR_TEST
+static struct {
+  __typeof__(&CFDataCreate) copy;
+  __typeof__(&CFDataCreateWithBytesNoCopy) adopt;
+  __typeof__(&CFRelease) release;
+  __typeof__(&PasteboardCreate) create;
+  __typeof__(&PasteboardSynchronize) sync;
+  __typeof__(&PasteboardClear) clear;
+  __typeof__(&PasteboardPutItemFlavor) put;
+  CFAllocatorRef allocator;
+  CFStringRef name, text;
+  bool ready;
+} api;
+
+static void load_clipboard(void *ctx) {
+  (void)ctx;
+  void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+                    RTLD_LAZY | RTLD_LOCAL);
+  void *app = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+                     RTLD_LAZY | RTLD_LOCAL);
+  if (!cf || !app) return;
+  api.copy = dlsym(cf, "CFDataCreate");
+  api.adopt = dlsym(cf, "CFDataCreateWithBytesNoCopy");
+  api.release = dlsym(cf, "CFRelease");
+  api.create = dlsym(app, "PasteboardCreate");
+  api.sync = dlsym(app, "PasteboardSynchronize");
+  api.clear = dlsym(app, "PasteboardClear");
+  api.put = dlsym(app, "PasteboardPutItemFlavor");
+  __typeof__(&CFStringCreateWithCString) string = dlsym(cf, "CFStringCreateWithCString");
+  const CFAllocatorRef *allocator = dlsym(cf, "kCFAllocatorMalloc");
+  if (!api.copy || !api.release || !api.create || !api.sync || !api.clear || !api.put || !string)
+    return;
+  if (allocator) api.allocator = *allocator;
+#ifdef HDR_PRIVATE_BOARD
+  api.name = kPasteboardUniqueName;
+#else
+  // kPasteboardClipboard is a CFSTR literal, which would force an eager link.
+  api.name = string(NULL, "com.apple.pasteboard.clipboard", kCFStringEncodingASCII);
+  if (!api.name) return;
+#endif
+  api.text = string(NULL, "public.utf8-plain-text", kCFStringEncodingASCII);
+  api.ready = api.text != NULL;
+}
+
+static PasteboardRef board;
 static void paste(CFDataRef data) {
-  static PasteboardRef pb;
   for (int attempt = 0; attempt < 2; attempt++) {
-    if (!pb && PasteboardCreate(kPasteboardClipboard, &pb) != noErr) {
-      pb = NULL;
+    if (!board && api.create(api.name, &board) != noErr) {
+      board = NULL;
       continue;
     }
-    PasteboardSynchronize(pb);
-    if (PasteboardClear(pb) == noErr &&
-        PasteboardPutItemFlavor(pb, (PasteboardItemID)1,
-                                CFSTR("public.utf8-plain-text"), data, 0) == noErr)
+    api.sync(board);
+    if (api.clear(board) == noErr &&
+        api.put(board, (PasteboardItemID)1, api.text, data, 0) == noErr)
       return;
-    CFRelease(pb);
-    pb = NULL;
+    api.release(board);
+    board = NULL;
   }
 }
+#else
+static const struct {
+  __typeof__(&CFDataCreate) copy;
+  __typeof__(&CFDataCreateWithBytesNoCopy) adopt;
+  __typeof__(&CFRelease) release;
+  void *allocator;
+} api = { CFDataCreate, CFDataCreateWithBytesNoCopy, CFRelease, kCFAllocatorMalloc };
 #endif
 
 // Only the transition from empty to full schedules a job. While the worker
@@ -78,7 +130,7 @@ static void copy_one(void *ctx) {
   pending = NULL;
   os_unfair_lock_unlock(&mu);
   paste(data);
-  CFRelease(data);
+  api.release(data);
 }
 
 // Values are one-based so zero can mark every non-alphabet byte.
@@ -209,12 +261,17 @@ static void decode(Decoder *d, const u8 *src, size_t n) {
 static void enqueue(Decoder *d) {
   if (!d->used || d->invalid || d->bits == 6 || (d->pad && d->pad != d->bits / 2))
     return;
+#ifndef HDR_TEST
+  static dispatch_once_t once;
+  dispatch_once_f(&once, NULL, load_clipboard);
+  if (!api.ready) return;
+#endif
   CFDataRef data;
-  if (d->heap && d->used > d->cap / 2) {
-    data = CFDataCreateWithBytesNoCopy(NULL, d->heap, (CFIndex)d->used, kCFAllocatorMalloc);
+  if (d->heap && d->used > d->cap / 2 && api.adopt && api.allocator) {
+    data = api.adopt(NULL, d->heap, (CFIndex)d->used, api.allocator);
     if (data) d->heap = NULL;
   } else {
-    data = CFDataCreate(NULL, d->heap ? d->heap : d->small, (CFIndex)d->used);
+    data = api.copy(NULL, d->heap ? d->heap : d->small, (CFIndex)d->used);
   }
   if (!data) return;
   os_unfair_lock_lock(&mu);
@@ -226,7 +283,7 @@ static void enqueue(Decoder *d) {
     if (!old) dispatch_async_f(pbq, NULL, copy_one);
   }
   os_unfair_lock_unlock(&mu);
-  if (data) CFRelease(data);
+  if (data) api.release(data);
 }
 
 // Only incomplete sequences need state across calls. Descriptor numbers

@@ -20,11 +20,13 @@ int main(int argc, char **argv) {
 }
 EOF
 if [ "$(uname -s)" = Darwin ]; then
-  cc -O3 -Wall -Wextra -Werror -dynamiclib -o "$d/libhdr.dylib" libhdr.c \
-    -framework ApplicationServices -framework CoreFoundation
+  cc -O3 -Wall -Wextra -Werror -dynamiclib -Wl,-x,-dead_strip -o "$d/libhdr.dylib" libhdr.c
+  if otool -L "$d/libhdr.dylib" | grep -Eq '(ApplicationServices|CoreFoundation)\.framework/'; then
+    echo "Clipboard frameworks should only load on the first copy" >&2
+    exit 1
+  fi
   cc -O2 -Wall -Wextra -Werror tests/probe.c -o "$d/probe"
-  cc -O2 -Wall -Wextra -Werror "$@" tests/pasteboard.c -o "$d/pasteboard" \
-    -lutil -framework ApplicationServices -framework CoreFoundation
+  cc -O2 -Wall -Wextra -Werror "$@" tests/pasteboard.c -o "$d/pasteboard" -lutil
   "$d/pasteboard"
 else
   # Linux checks path selection only. There is no dyld loader.
