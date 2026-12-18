@@ -171,8 +171,8 @@ static void append(Parser *p, const u8 *b, size_t n) {
   p->len = need;
 }
 
-static void finish(Parser *p) {
-  if (!p->overflow) osc_done(p->body, p->len);
+static void end_osc(Parser *p, bool commit) {
+  if (commit && !p->overflow) osc_done(p->body, p->len);
   p->osc = p->escaped = p->overflow = false;
   p->len = 0;
 }
@@ -184,22 +184,20 @@ static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n) {
   size_t i = 0;
   while (i < n) {
     if (p->escaped) {
-      if (b[i] == '\\') { finish(p); i++; continue; }
+      if (b[i] == '\\') { end_osc(p, true); i++; continue; }
       // A new escape cancels the unterminated body. Reparse the held ESC.
-      p->osc = p->escaped = p->overflow = false;
-      p->len = 0;
+      end_osc(p, false);
       p->matched = 1;
     }
     if (p->osc) {
-      const u8 *bel = memchr(b + i, 7, n - i);
-      const u8 *end = bel ? bel : b + n;
-      const u8 *esc = memchr(b + i, 27, (size_t)(end - (b + i)));
-      if (esc) end = esc;
-      append(p, b + i, (size_t)(end - (b + i)));
-      i = (size_t)(end - b);
+      // Stop at the first control byte in one pass. Searching the entire
+      // remaining buffer for BEL on each ST-terminated OSC was quadratic.
+      size_t start = i;
+      while (i < n && b[i] != 7 && b[i] != 27 && b[i] != 24 && b[i] != 26) i++;
+      append(p, b + start, i - start);
       if (i < n) {
-        if (esc) p->escaped = true;
-        else finish(p);
+        if (b[i] == 27) p->escaped = true;
+        else end_osc(p, b[i] == 7); // BEL commits, CAN and SUB cancel
         i++;
       }
       continue;
@@ -254,22 +252,34 @@ typedef ssize_t (*writev_fn)(int, const struct iovec *, int);
 // Exactly one of one/many is set: the call to make when the data passes through.
 static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, writev_fn many) {
   int saved = errno;
-  if (owner != getpid() || inside() || fd < 0 || count <= 0 || count > IOV_MAX)
+  if (owner != getpid() || inside() || fd < 0 || !v || count <= 0 || count > IOV_MAX)
     goto direct;
   set_inside(true);
-  // Scan first: plain output with no pending sequence costs no system call.
+  // Validate the whole vector before touching payloads. Darwin rejects
+  // aggregate lengths above INT_MAX before copying any bytes.
+#ifdef __APPLE__
+  const size_t max_write = INT_MAX;
+#else
+  const size_t max_write = SSIZE_MAX;
+#endif
   size_t total = 0;
-  bool candidate = false;
   for (int i = 0; i < count; i++) {
     size_t n = v[i].iov_len;
-    if (n > SSIZE_MAX - total) goto bypass;
+    if (n > max_write - total || (n && !v[i].iov_base)) goto bypass;
     total += n;
-    if (!candidate && plain(v[i].iov_base, n) < n) candidate = true;
   }
+  // Plain output with no pending sequence costs no extra system call.
+  bool candidate = false;
+  for (int i = 0; i < count && !candidate; i++)
+    candidate = plain(v[i].iov_base, v[i].iov_len) < v[i].iov_len;
   if (!total || (!candidate && !active)) goto bypass;
   // Never filter file, socket or pipe payloads. Do not cache fd numbers.
   dev_t device;
   if (!character_device(fd, &device) || !terminal(fd, &device)) goto bypass;
+  // isatty also accepts an input-only descriptor. Never report a successful
+  // write or change the clipboard when the kernel would reject the write.
+  int flags = fcntl(fd, F_GETFL);
+  if (flags == -1 || (flags & O_ACCMODE) == O_RDONLY) goto bypass;
 
   os_unfair_lock_lock(&mu);
   if (!owner) goto unlock;

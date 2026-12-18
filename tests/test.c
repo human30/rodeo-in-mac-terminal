@@ -89,6 +89,7 @@ static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); 
 
 #define SEND(fd, text) assert(hdr_write(fd, text, sizeof(text)-1) == (ssize_t)sizeof(text)-1)
 #define HELLO "\033]52;c;aGVsbG8=\007"
+#define QUERY "\033]52;c;?\033\\"
 #define LINK "\033]8;;url\033\\text\033]8;;\033\\"
 static void expect(int fd, const char *s) {
   char buf[256];
@@ -142,6 +143,53 @@ static void split(int m, int s) {
   expect(m, LINK "plain");
   expect(p[0], "pipe");
   close(p[0]); close(p[1]);
+}
+
+static void interrupted_sequences(int m, int s) {
+  int before = created;
+  // CAN and SUB must stop consuming ordinary output, even across writes.
+  SEND(s, "\033]52;c;YQ==");
+  SEND(s, "\030after CAN\033]52;c;YWJj\032after SUB");
+  expect(m, "after CANafter SUB");
+  SEND(s, "\033]52;c;YmFk\033");
+  SEND(s, "[0m" QUERY "visible");
+  expect(m, "\033[0mvisible");
+  // A buffer of ST-terminated queries used to rescan its entire tail per OSC.
+  size_t n = sizeof(QUERY) - 1;
+  static char batch[65536 * (sizeof(QUERY) - 1)];
+  for (size_t i = 0; i < sizeof batch; i += n) memcpy(batch + i, QUERY, n);
+  assert(hdr_write(s, batch, sizeof batch) == sizeof batch);
+  assert(created == before && !job && !active);
+  SEND(s, HELLO "ok");
+  expect(m, "ok");
+  run_job();
+  assert(!strcmp(clipboard, "hello"));
+}
+
+static void invalid_writes(int m, int s) {
+  int rd = open(ttyname(s), O_RDONLY | O_NOCTTY);
+  assert(rd >= 0);
+  int before = created;
+  assert(hdr_write(rd, HELLO, sizeof(HELLO)-1) == -1 && errno == EBADF);
+  SEND(s, "\033]5");
+  struct iovec tail = {"2;c;YQ==\007", 9};
+  assert(hdr_writev(rd, &tail, 1) == -1 && errno == EBADF);
+  SEND(s, "2;c;?\007");
+  assert(!hdr_close(rd));
+  assert(created == before && !job && !active);
+  expect(m, "");
+
+  // Leave invalid buffers to the kernel. Never dereference them in the filter.
+  struct iovec bad = {NULL, 1};
+  assert(hdr_write(s, NULL, 1) == -1 && errno == EFAULT);
+  assert(hdr_writev(s, &bad, 1) == -1 && errno == EFAULT);
+  assert(hdr_writev(s, NULL, 1) == -1 && errno == EFAULT);
+#ifdef __APPLE__
+  struct iovec huge[] = {{"a", INT_MAX}, {"b", 1}};
+  assert(hdr_write(s, "x", (size_t)INT_MAX + 1) == -1 && errno == EINVAL);
+  assert(hdr_writev(s, huge, 2) == -1 && errno == EINVAL);
+#endif
+  expect(m, "");
 }
 
 static void partial(int m, int s) {
@@ -275,6 +323,8 @@ int main(void) {
   partial(m,s);
   nonblocking(m,s);
   split(m,s);
+  interrupted_sequences(m,s);
+  invalid_writes(m,s);
   terminals(m,s);
   assert(!job && !live);
   close(m); close(s);
