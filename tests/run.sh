@@ -20,7 +20,11 @@ int main(int argc, char **argv) {
 }
 EOF
 if [ "$(uname -s)" = Darwin ]; then
-  cc -O3 -Wall -Wextra -Werror -dynamiclib -Wl,-x,-dead_strip -o "$d/libhdr.dylib" libhdr.c
+  # Exercise a clean install, leaving the user's build directory alone.
+  mkdir "$d/src"
+  cp Makefile hdr libhdr.c "$d/src/"
+  make -s -C "$d/src" install PREFIX="$d" CFLAGS="-O3 -Wall -Wextra -Werror"
+  mv "$d/lib/libhdr.dylib" "$d/libhdr.dylib"
   if otool -L "$d/libhdr.dylib" | grep -Eq '(ApplicationServices|CoreFoundation)\.framework/'; then
     echo "Clipboard frameworks should only load on the first copy" >&2
     exit 1
@@ -38,6 +42,9 @@ python3 - "$d" <<'PY'
 import errno, os, pathlib, pty, select, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 hdr = root / "bin/hdr"
+if sys.platform == "darwin":
+    expected = b"#!/bin/dash" if os.access("/bin/dash", os.X_OK) else b"#!/bin/sh"
+    assert hdr.read_bytes().splitlines()[0] == expected
 master, slave = pty.openpty()
 def check(args, code, output, stdin=slave):
     p = subprocess.run([hdr, *args], stdin=stdin, capture_output=True, text=True, timeout=5)
@@ -99,6 +106,12 @@ check(["relative"], 0, "<relative>" + str(path))
 dash = root / "bin/-local-command"
 dash.symlink_to("rodeo")
 check(["--", "-local-command", "args"], 0, "<args>" + str(path))
+if sys.platform == "darwin":
+    # Check the portable launcher alongside the optimized install.
+    hdr = root / "src/hdr"
+    hdr.with_name("libhdr.dylib").symlink_to(source)
+    check(["fallback", ""], 0, "<fallback><>" + str(hdr.with_name("libhdr.dylib")))
+    probe()
 hdr = root / "missing:separator" / "hdr"
 hdr.parent.mkdir()
 hdr.write_bytes(link.read_bytes())
