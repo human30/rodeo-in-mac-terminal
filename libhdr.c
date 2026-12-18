@@ -442,17 +442,35 @@ static void release_parser(void *ctx) {
 }
 
 // Keep the cleanup scope (a setjmp boundary on glibc) local to the writes.
-static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count, write_fn emit) {
+static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
+                     write_fn emit, writev_fn many) {
   int error;
   ssize_t done;
   pthread_cleanup_push(release_parser, p);
   done = 0;
   p->fd = fd;
   for (int i = 0; i < count; i++) {
-    ssize_t r = feed(p, fd, v[i].iov_base, v[i].iov_len, emit);
+    // Keep adjacent literal vectors together even when the call also
+    // contains an OSC. Stop before any complete or partial header.
+    int end = i;
+    size_t n = 0;
+    if (i + 1 < count && !p->matched && !p->osc) {
+      while (end < count && plain(v[end].iov_base, v[end].iov_len) == v[end].iov_len)
+        n += v[end++].iov_len;
+    }
+    ssize_t r;
+    if (end - i >= 2) {
+      int start = i;
+      i = end - 1;
+      if (!n) continue;
+      r = many(fd, v + start, end - start);
+    } else {
+      n = v[i].iov_len;
+      r = feed(p, fd, v[i].iov_base, n, emit);
+    }
     if (r < 0) { if (!done) done = -1; break; }
     done += r;
-    if ((size_t)r < v[i].iov_len) break;
+    if ((size_t)r < n) break;
   }
   error = errno;
   pthread_cleanup_pop(1);
@@ -494,7 +512,7 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
 
   Parser *p = acquire_parser(device, -1, candidate);
   if (!p) goto bypass;
-  ssize_t done = feedv(p, fd, v, count, one);
+  ssize_t done = feedv(p, fd, v, count, one, many);
   int error = errno;
   set_inside(false);
   errno = done < 0 ? error : saved;

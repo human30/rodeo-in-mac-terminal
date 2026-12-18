@@ -106,7 +106,23 @@ static ssize_t write_nocancel(int fd, const void *buf, size_t n) {
   return test_write(fd, buf, n);
 }
 #define close_nocancel close
-#define writev_nocancel writev
+static int vector_calls;
+static ssize_t writev_nocancel(int fd, const struct iovec *v, int count) {
+  vector_calls++;
+  if (quota < 0) return writev(fd, v, count);
+  if (quota == 0) { errno = EAGAIN; return -1; }
+  struct iovec clipped[IOV_MAX];
+  size_t remaining = (size_t)quota;
+  int i = 0;
+  for (; i < count && remaining; i++) {
+    clipped[i] = v[i];
+    if (clipped[i].iov_len > remaining) clipped[i].iov_len = remaining;
+    remaining -= clipped[i].iov_len;
+  }
+  ssize_t r = writev(fd, clipped, i);
+  if (r > 0) quota -= r;
+  return r;
+}
 #include <sys/stat.h>
 static int stats;
 static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); }
@@ -318,6 +334,23 @@ static void invalid_writes(int m, int s) {
 static void partial(int m, int s) {
   const char text[] = "abc" HELLO "DEF";
   size_t len = sizeof text - 1;
+  struct iovec grouped[] = {{"a",1}, {NULL,0}, {"bc",2}, {HELLO,sizeof(HELLO)-1},
+                            {"D",1}, {"EF",2}};
+  for (int i = 0; i <= 6; i++) {
+    int before = created;
+    vector_calls = 0;
+    quota = i;
+    ssize_t r = hdr_writev_nc(s, grouped, 6);
+    assert(vector_calls == (i >= 3 ? 2 : 1));
+    if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
+    assert(r == i + (i >= 3 ? (ssize_t)sizeof(HELLO)-1 : 0));
+    assert(created == before + (i >= 3));
+    quota = -1;
+    assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
+    expect(m, "abcDEF");
+    assert(created == before + 1);
+    run_job();
+  }
   for (int i = 0; i <= 6; i++) {
     int before = created;
     quota = i;
