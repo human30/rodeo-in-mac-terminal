@@ -6,16 +6,26 @@ trap 'rm -rf "$d"' EXIT
 sh -n hdr
 mkdir "$d/bin" "$d/lib"
 cp hdr "$d/bin/"
-if [ "$(uname -s)" = Darwin ]; then
-  cc -O3 -dynamiclib -o "$d/libhdr.dylib" libhdr.c -framework ApplicationServices -framework CoreFoundation
-  # A local executable avoids SIP. A query exercises dyld without changing the clipboard.
-  cc -x c -o "$d/probe" - <<'EOF'
-#include <unistd.h>
-int main(void) {
-  const char s[] = "A\033]52;c;?\007B";
-  return write(1, s, sizeof s - 1) != sizeof s - 1;
+# Compile the target for the same architecture as libhdr. System printf and
+# /bin/sh may use arm64e or discard DYLD_* depending on the macOS host.
+cc -Wall -Wextra -Werror -x c -o "$d/bin/rodeo" - <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  const char *libs = getenv("DYLD_INSERT_LIBRARIES");
+  if (!libs) return 1;
+  for (int i = 1; i < argc; i++) printf("<%s>", argv[i]);
+  fputs(libs, stdout);
+  return 0;
 }
 EOF
+if [ "$(uname -s)" = Darwin ]; then
+  cc -O3 -Wall -Wextra -Werror -dynamiclib -o "$d/libhdr.dylib" libhdr.c \
+    -framework ApplicationServices -framework CoreFoundation
+  cc -O2 -Wall -Wextra -Werror tests/probe.c -o "$d/probe"
+  cc -O2 -Wall -Wextra -Werror "$@" tests/pasteboard.c -o "$d/pasteboard" \
+    -lutil -framework ApplicationServices -framework CoreFoundation
+  "$d/pasteboard"
 else
   # Linux checks path selection only. There is no dyld loader.
   touch "$d/libhdr.dylib"
@@ -23,7 +33,7 @@ fi
 cc -std=gnu11 -O2 -Wall -Wextra -Werror "$@" tests/test.c -pthread -lutil -o "$d/test"
 "$d/test"
 python3 - "$d" <<'PY'
-import os, pathlib, pty, select, subprocess, sys
+import errno, os, pathlib, pty, select, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 hdr = root / "bin/hdr"
 master, slave = pty.openpty()
@@ -32,26 +42,60 @@ def check(args, code, output, stdin=slave):
     if p.returncode != code or output not in (p.stderr if code else p.stdout):
         raise SystemExit(f"{args} returned {p.returncode}, {p.stdout!r}, {p.stderr!r}")
 
+def probe():
+    # Darwin can wait for a controlling terminal to drain during process exit.
+    # Read as the child runs and close the master before waiting for it.
+    reader, writer = pty.openpty()
+    proc = subprocess.Popen([hdr, "--", root / "probe"], stdin=writer, stdout=writer,
+                            stderr=writer, start_new_session=True)
+    os.close(writer)
+    result = bytearray()
+    try:
+        while select.select([reader], [], [], 5)[0]:
+            try:
+                chunk = os.read(reader, 1024)
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            result.extend(chunk)
+    finally:
+        os.close(reader)
+    if proc.wait(timeout=5) or result != b"ABCDE\033]FG\033]52;c;?\007H\033]5":
+        raise SystemExit(f"native OSC 52 filtering failed: {proc.returncode}, {result!r}")
+
 check([], 2, "TTY required", subprocess.DEVNULL)
 check(["--"], 2, "usage:")
 check(["--", "hdr-nonexistent-command"], 127, "not found")
+check(["--", "--"], 127, "not found")
+check(["--", "-v"], 127, "not found")
 check(["--", "echo", "test"], 1, "libhdr.dylib")
 os.environ["PATH"] = str(hdr.parent) + os.pathsep + os.environ["PATH"]
 rodeo = hdr.with_name("rodeo")
-rodeo.write_text('#!/bin/sh\nprintf "<%s>" "$@"\nprintf "%s" "$DYLD_INSERT_LIBRARIES"\n')
-rodeo.chmod(0o755)
 source = root / "libhdr.dylib"
 for base in (root / "lib", root / "bin"):
     lib = base / "libhdr.dylib"
     source.rename(lib)
     source = lib
-    check(["--", "printf", "<%s>", "one two", "three"], 0, "<one two><three>")
-    # SIP may strip DYLD_* when starting /bin/sh on macOS.
     path = hdr.parent / "../lib/libhdr.dylib" if base.name == "lib" else lib
-    check(["one two"], 0, "<one two>" + (str(path) if sys.platform != "darwin" else ""))
+    check(["--", rodeo, "one two", "three"], 0, "<one two><three>" + str(path))
+    check(["one two"], 0, "<one two>" + str(path))
     if sys.platform == "darwin":
-        subprocess.run([hdr, "--", root / "probe"], stdin=slave, stdout=slave, check=True, timeout=5)
-        if not select.select([master], [], [], 2)[0] or os.read(master, 128) != b"AB":
-            raise SystemExit("native OSC 52 filtering failed")
+        probe()
+link = root / "custom path" / "hdr"
+link.parent.mkdir()
+link.symlink_to("../bin/hdr")
+hdr = link
+check(["--", rodeo, "", "two words", "-v"], 0, "<><two words><-v>" + str(path))
+if sys.platform == "darwin":
+    probe()
+hdr = root / "missing:separator" / "hdr"
+hdr.parent.mkdir()
+hdr.write_bytes(link.read_bytes())
+hdr.chmod(0o755)
+hdr.with_name("libhdr.dylib").touch()
+check(["--", rodeo, "test"], 1, "cannot contain")
 print("hdr launcher checks passed")
 PY
