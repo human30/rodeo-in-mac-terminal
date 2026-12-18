@@ -11,5 +11,9 @@ command -v "$1" >/dev/null || { echo "hdr: '$1' not found" >&2; exit 127; }
 d=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 p="$d/libhdr.dylib"
 [ -f "$p" ] || p="$d/../lib/libhdr.dylib"
+[ -f "$p" ] && [ -r "$p" ] || {
+  echo "hdr: libhdr.dylib not found or unreadable in $d or $d/../lib" >&2
+  exit 1
+}
 export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
 exec "$@"

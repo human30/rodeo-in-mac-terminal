@@ -1,166 +1,377 @@
+#ifndef HDR_TEST
 #include <ApplicationServices/ApplicationServices.h>
 #include <dispatch/dispatch.h>
-#include <errno.h>
 #include <os/lock.h>
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 typedef unsigned char u8;
-static os_unfair_lock mu;
+static const u8 header[] = "\033]52;";
+enum { HLEN = sizeof header - 1, LIMIT = 1 << 22 };
+
+static os_unfair_lock mu = OS_UNFAIR_LOCK_INIT;
+static _Thread_local volatile sig_atomic_t inside;
+static _Atomic pid_t owner;
 static dispatch_queue_t pbq;
-static pid_t pbq_pid;
-static _Atomic uint64_t cb_gen;
-static int tty, lfd = 1;
-static u8 st, hl, ovf, *pay, fdc[1024];
-static size_t plen, pcap;
-static const u8 H[] = "\x1b]52;";
+static _Atomic(CFDataRef) pending;
 
-static int is_tty(int fd) {
-  if (!tty || fd <= 0) return 0;
-  if (fd >= 1024) return isatty(fd);
-  if (!fdc[fd]) fdc[fd] = isatty(fd) ? 2 : 1;
-  return fdc[fd] == 2;
-}
-
-static int wall(int fd, const void *p, size_t n) {
-  for (const u8 *s = p; n; ) {
-    ssize_t w = write(fd, s, n);
-    if (w > 0) { s += w; n -= (size_t)w; }
-    else if (errno != EINTR) return -1;
+#ifndef HDR_TEST
+static void paste(CFDataRef data) {
+  static PasteboardRef pb;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    if (!pb && PasteboardCreate(kPasteboardClipboard, &pb) != noErr) {
+      pb = NULL;
+      continue;
+    }
+    PasteboardSynchronize(pb);
+    if (PasteboardClear(pb) == noErr &&
+        PasteboardPutItemFlavor(pb, (PasteboardItemID)1,
+                                CFSTR("public.utf8-plain-text"), data, 0) == noErr)
+      return;
+    CFRelease(pb);
+    pb = NULL;
   }
-  return 0;
+}
+#endif
+
+// Only the transition from empty to full schedules a job. While the worker
+// owns one item, subsequent copies can replace the single waiting item.
+static void copy_one(void *ctx) {
+  (void)ctx;
+  CFDataRef data = atomic_exchange(&pending, NULL);
+  paste(data);
+  CFRelease(data);
 }
 
-static void osc_done(void) {
-  u8 *sep = ovf ? NULL : memchr(pay, ';', plen);
-  size_t len = plen; plen = ovf = 0;
+static int base64(u8 c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  return c == '+' ? 62 : c == '/' ? 63 : -1;
+}
+
+static void osc_done(u8 *body, size_t len) {
+  u8 *sep = len ? memchr(body, ';', len) : NULL;
   if (!sep) return;
-  u8 *r = sep + 1, *p = r, *e = pay + len, *q = r;
-  while (p < e && *p <= ' ') p++;
-  if (p == e) return;
-  unsigned acc = 0; int bits = 0;
-  for (; p < e; p++) {
-    if (*p <= ' ' || *p == '=') continue;
-    int c = *p, v = c > 64 && c < 91 ? c - 65 : c > 96 && c < 123 ? c - 71 : c > 47 && c < 58 ? c + 4 : c == '+' ? 62 : c == '/' ? 63 : -1;
-    if (v < 0) return;
+  u8 *out = sep + 1, *q = out;
+  unsigned acc = 0, bits = 0, pad = 0;
+  for (u8 *p = out; p < body + len; p++) {
+    if (*p == ' ' || (*p >= '\t' && *p <= '\r')) continue;
+    if (*p == '=') { pad++; continue; }
+    int v = base64(*p);
+    if (pad || v < 0) return;
     acc = (acc << 6) | (unsigned)v;
-    if ((bits += 6) >= 8) { bits -= 8; *q++ = (u8)(acc >> bits); }
+    bits += 6;
+    if (bits >= 8) { bits -= 8; *q++ = (u8)(acc >> bits); }
   }
-  if (bits == 6) return;
-  CFDataRef cf = CFDataCreate(NULL, r, (CFIndex)(q - r));
-  if (!cf) return;
-  if (pbq_pid != getpid()) { pbq = dispatch_queue_create("hdr", 0); pbq_pid = getpid(); }
-  uint64_t gen = ++cb_gen;
-  dispatch_async(pbq, ^{
-    static PasteboardRef pb;
-    if (gen == cb_gen) {
-      if (!pb && PasteboardCreate(kPasteboardClipboard, &pb) != noErr) pb = NULL;
-      if (pb) {
-        PasteboardSynchronize(pb);
-        if (PasteboardClear(pb) != noErr || PasteboardPutItemFlavor(pb, (PasteboardItemID)1, CFSTR("public.utf8-plain-text"), cf, 0) != noErr) {
-          CFRelease(pb); pb = NULL;
-          if (PasteboardCreate(kPasteboardClipboard, &pb) == noErr) {
-            PasteboardClear(pb);
-            PasteboardPutItemFlavor(pb, (PasteboardItemID)1, CFSTR("public.utf8-plain-text"), cf, 0);
-          }
-        }
-      }
-    }
-    CFRelease(cf);
-  });
+  if (q == out || bits == 6 || (pad && pad != bits / 2)) return;
+
+  CFDataRef data = CFDataCreate(NULL, out, (CFIndex)(q - out));
+  if (!data) return;
+  if (!pbq) pbq = dispatch_queue_create("hdr", NULL);
+  CFDataRef old = atomic_exchange(&pending, data);
+  if (old) CFRelease(old);
+  else dispatch_async_f(pbq, NULL, copy_one);
 }
 
-static int clean(const u8 *b, size_t n) {
-  if (!n) return 1;
-  for (const u8 *p = b, *e = b + n, *x; (x = memchr(p, 27, (size_t)(e - p))); p = x + 1)
-    if (x + 1 == e || x[1] == ']') return 0;
-  return 1;
+// Only incomplete sequences need state across calls. Descriptor numbers
+// can be reused, and several descriptors can write to the same terminal.
+typedef struct Parser {
+  struct Parser *next;
+  dev_t device;
+  int fd;
+  uint64_t generation;
+  size_t matched, sent;
+  bool osc, escaped, overflow;
+  u8 *body;
+  size_t len, cap;
+} Parser;
+
+static Parser *parsers;
+static _Atomic bool active;
+static _Atomic uint64_t generation;
+
+#ifdef __APPLE__
+static dev_t tty_alias = (dev_t)-1;
+#endif
+
+static bool character_device(int fd, dev_t *device) {
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISCHR(st.st_mode)) return false;
+  *device = st.st_rdev;
+  return true;
 }
 
-static int feed(int fd, const u8 *b, size_t n) {
-  lfd = fd;
+static bool terminal(int fd, dev_t *device) {
+  if (!isatty(fd)) return false;
+#ifdef __APPLE__
+  char name[128];
+  if (ioctl(fd, TIOCPTYGNAME, name) == 0) return false; // master writes are input
+  if (*device == tty_alias) {
+    int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc info;
+    size_t len = sizeof info;
+    if (!sysctl(mib, 4, &info, &len, NULL, 0) && len == sizeof info)
+      *device = info.kp_eproc.e_tdev;
+  }
+#else
+  unsigned number;
+  if (ioctl(fd, TIOCGPTN, &number) == 0) return false;
+  if (ioctl(fd, TIOCGDEV, &number) == 0) *device = number;
+#endif
+  return true;
+}
+
+// Return the length of the contiguous pass-through span, including OSC 0/8
+// and other escapes. Only a complete header or its trailing prefix can stop it.
+static size_t plain(const u8 *b, size_t n) {
   for (size_t i = 0; i < n; ) {
-    u8 c = b[i], t[2] = {27, c};
-    const u8 *s = b + i; size_t rem = n - i;
-    if (st == 0) {
-      const u8 *x = memchr(s, 27, rem); size_t k = x ? (size_t)(x - s) : rem;
-      if (wall(fd, s, k) < 0) return -1;
-      if (!x) return 0;
-      st = 1; i += k + 1;
-    } else if (st == 1) {
-      i++;
-      if (c == ']') { hl = 0; st = 2; }
-      else if (c == 27) { if (wall(fd, H, 1) < 0) return -1; }
-      else { if (wall(fd, t, 2) < 0) return -1; st = 0; }
-    } else if (st == 2) {
-      i++;
-      if (c == H[2 + hl]) { if (++hl == 3) { plen = ovf = 0; st = 3; } }
-      else { if (wall(fd, H, 2 + hl) < 0) return -1; if (c == 27) st = 1; else { if (wall(fd, &c, 1) < 0) return -1; st = 0; } }
-    } else if (st == 3) {
-      const u8 *bel = memchr(s, 7, rem), *esc = memchr(s, 27, rem), *cut = bel && (!esc || bel < esc) ? bel : (esc ? esc : b + n);
-      size_t k = (size_t)(cut - s), nk = plen + k;
-      if (!ovf && k) {
-        if (nk > (1u << 22)) { plen = 0; ovf = 1; }
-        else {
-          if (nk > pcap) { u8 *q = realloc(pay, nk * 2); if (!q) { plen = 0; ovf = 1; } else { pay = q; pcap = nk * 2; } }
-          if (!ovf) { memcpy(pay + plen, s, k); plen = nk; }
-        }
-      }
-      i = (size_t)(cut - b) + (cut < b + n);
-      if (cut == bel) { osc_done(); st = 0; } else if (cut == esc) st = 4;
-    } else {
-      i++;
-      if (c == '\\') { osc_done(); st = 0; }
-      else { plen = ovf = 0; if (c == 27) st = 1; else { if (wall(fd, t, 2) < 0) return -1; st = 0; } }
-    }
+    const u8 *esc = memchr(b + i, 27, n - i);
+    if (!esc) break;
+    i = (size_t)(esc - b);
+    if (!memcmp(esc, header, n - i < HLEN ? n - i : HLEN)) return i;
+    i++;
   }
-  return 0;
+  return n;
 }
 
-extern int close_nocancel(int) __asm__("_close$NOCANCEL");
-int hdr_close(int fd) { if ((unsigned)fd < 1024) fdc[fd] = 0; return close(fd); }
-int hdr_close_nc(int fd) { if ((unsigned)fd < 1024) fdc[fd] = 0; return close_nocancel(fd); }
-int hdr_dup2(int a, int b) { if ((unsigned)b < 1024) fdc[b] = 0; return dup2(a, b); }
+static void append(Parser *p, const u8 *b, size_t n) {
+  if (p->overflow || !n) return;
+  if (n > LIMIT - p->len) { p->overflow = true; return; }
+  size_t need = p->len + n;
+  if (need > p->cap) {
+    size_t cap = need > LIMIT / 2 ? LIMIT : need * 2;
+    u8 *body = realloc(p->body, cap);
+    if (!body) { p->overflow = true; return; }
+    p->body = body;
+    p->cap = cap;
+  }
+  memcpy(p->body + p->len, b, n);
+  p->len = need;
+}
+
+static void finish(Parser *p) {
+  if (!p->overflow) osc_done(p->body, p->len);
+  p->osc = p->escaped = p->overflow = false;
+  p->len = 0;
+}
+
+// Commit input in order. A short write never consumes the rest of the span
+// or runs a later clipboard operation. Prefix bytes accepted in a previous
+// call belong to that call even if they now have to be written literally.
+static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n) {
+  size_t i = 0;
+  while (i < n) {
+    if (p->escaped) {
+      if (b[i] == '\\') { finish(p); i++; continue; }
+      // A new escape cancels the unterminated body. Reparse the held ESC.
+      p->osc = p->escaped = p->overflow = false;
+      p->len = 0;
+      p->matched = 1;
+    }
+    if (p->osc) {
+      const u8 *bel = memchr(b + i, 7, n - i);
+      const u8 *end = bel ? bel : b + n;
+      const u8 *esc = memchr(b + i, 27, (size_t)(end - (b + i)));
+      if (esc) end = esc;
+      append(p, b + i, (size_t)(end - (b + i)));
+      i = (size_t)(end - b);
+      if (i < n) {
+        if (esc) p->escaped = true;
+        else finish(p);
+        i++;
+      }
+      continue;
+    }
+    if (p->matched) {
+      if (!p->sent && b[i] == header[p->matched]) {
+        i++;
+        if (++p->matched == HLEN) { p->matched = 0; p->osc = true; }
+        continue;
+      }
+      ssize_t w = write(fd, header + p->sent, p->matched - p->sent);
+      if (w <= 0) return i ? (ssize_t)i : w;
+      p->sent += (size_t)w;
+      if (p->sent == p->matched) p->matched = p->sent = 0;
+      continue;
+    }
+    size_t k = plain(b + i, n - i);
+    if (k) {
+      ssize_t w = write(fd, b + i, k);
+      if (w <= 0) return i ? (ssize_t)i : w;
+      i += (size_t)w;
+      if ((size_t)w < k) break;
+    }
+    if (i < n) { p->matched = 1; i++; }
+  }
+  return (ssize_t)i;
+}
+
+static void remove_parser(Parser **slot) {
+  Parser *p = *slot;
+  *slot = p->next;
+  free(p->body);
+  free(p);
+  active = parsers != NULL;
+}
+
+static ssize_t filter(int fd, const struct iovec *v, int count, bool vector) {
+  int saved = errno;
+  if (inside || fd < 0 || count <= 0 || count > IOV_MAX || owner != getpid())
+    goto direct;
+  inside = 1;
+  // Never scan file, socket or pipe payloads. Do not cache fd numbers.
+  dev_t device;
+  if (!character_device(fd, &device)) goto bypass;
+  size_t total = 0;
+  bool candidate = false;
+  for (int i = 0; i < count; i++) {
+    size_t n = v[i].iov_len;
+    if (n > SSIZE_MAX - total) goto bypass;
+    total += n;
+    if (!candidate && plain(v[i].iov_base, n) < n) candidate = true;
+  }
+  if (!total || (!candidate && !active) || !terminal(fd, &device)) goto bypass;
+
+  os_unfair_lock_lock(&mu);
+  if (!owner) goto unlock;
+  Parser **slot = &parsers;
+  while (*slot && (*slot)->device != device) slot = &(*slot)->next;
+  if (!*slot) {
+    if (!candidate) goto unlock;
+    *slot = calloc(1, sizeof **slot);
+    if (!*slot) goto unlock;
+    (*slot)->device = device;
+    active = true;
+  }
+  Parser *p = *slot;
+  p->fd = fd;
+  p->generation = ++generation;
+  ssize_t done = 0;
+  for (int i = 0; i < count; i++) {
+    ssize_t r = feed(p, fd, v[i].iov_base, v[i].iov_len);
+    if (r < 0) { if (!done) done = -1; break; }
+    done += r;
+    if ((size_t)r < v[i].iov_len) break;
+  }
+  int error = errno;
+  if (!p->matched && !p->osc) remove_parser(slot);
+  os_unfair_lock_unlock(&mu);
+  inside = 0;
+  errno = done < 0 ? error : saved;
+  return done;
+
+unlock:
+  os_unfair_lock_unlock(&mu);
+bypass:
+  inside = 0;
+direct:
+  errno = saved;
+  return vector ? writev(fd, v, count) : write(fd, v->iov_base, v->iov_len);
+}
 
 ssize_t hdr_write(int fd, const void *b, size_t n) {
-  if (!n || !is_tty(fd)) return write(fd, b, n);
-  os_unfair_lock_lock(&mu);
-  if (!st && clean(b, n)) { os_unfair_lock_unlock(&mu); return write(fd, b, n); }
-  int r = feed(fd, b, n);
-  os_unfair_lock_unlock(&mu);
-  return r < 0 ? -1 : (ssize_t)n;
+  struct iovec v = {(void *)b, n};
+  return filter(fd, &v, 1, false);
 }
 
-ssize_t hdr_writev(int fd, const struct iovec *v, int c) {
-  if (c <= 0 || !is_tty(fd)) return writev(fd, v, c);
+ssize_t hdr_writev(int fd, const struct iovec *v, int count) {
+  return filter(fd, v, count, true);
+}
+
+// A different thread may already have reused fd by the time close returns.
+static void forget(int fd, uint64_t before) {
+  if (inside || !active || owner != getpid()) return;
+  inside = 1;
+  int saved = errno;
   os_unfair_lock_lock(&mu);
-  const struct iovec *q = v, *e = v + c;
-  if (!st) {
-    while (q < e && clean(q->iov_base, q->iov_len)) q++;
-    if (q == e) { os_unfair_lock_unlock(&mu); return writev(fd, v, c); }
+  Parser **slot = &parsers;
+  while (*slot) {
+    if ((*slot)->fd == fd && (*slot)->generation <= before) remove_parser(slot);
+    else slot = &(*slot)->next;
   }
-  ssize_t tot = 0;
-  for (q = v; q < e; tot += (ssize_t)q++->iov_len)
-    if (feed(fd, q->iov_base, q->iov_len) < 0) { os_unfair_lock_unlock(&mu); return -1; }
   os_unfair_lock_unlock(&mu);
-  return tot;
+  errno = saved;
+  inside = 0;
 }
 
-__attribute__((constructor)) static void hdr_init(void) { tty = isatty(1) ? (fdc[1] = 2) : isatty(0); }
+int hdr_close(int fd) {
+  uint64_t before = generation;
+  int r = close(fd);
+  if (!r) forget(fd, before);
+  return r;
+}
+
+int hdr_dup2(int a, int b) {
+  uint64_t before = generation;
+  int r = dup2(a, b);
+  if (r >= 0 && a != b) forget(b, before);
+  return r;
+}
+
+__attribute__((constructor)) static void hdr_init(void) {
+#ifdef __APPLE__
+  struct stat st;
+  if (!stat("/dev/tty", &st)) tty_alias = st.st_rdev;
+#endif
+  owner = getpid();
+}
+
+static void barrier(void *ctx) { (void)ctx; }
 
 __attribute__((destructor)) static void hdr_fini(void) {
-  if (tty) {
-    os_unfair_lock_lock(&mu);
-    if (st == 1 || st == 2) wall(lfd, H, st == 1 ? 1 : 2 + hl);
-    st = 0; tty = 0;
-    os_unfair_lock_unlock(&mu);
+  if (owner != getpid() || inside) return;
+  inside = 1;
+  os_unfair_lock_lock(&mu);
+  owner = 0;
+  while (parsers) {
+    Parser *p = parsers;
+    if (p->matched) {
+      // Pin the file description before checking it, even for unhooked closes.
+      int fd = fcntl(p->fd, F_DUPFD_CLOEXEC, 0);
+      if (fd >= 0) {
+        dev_t device;
+        if (character_device(fd, &device) && terminal(fd, &device) && device == p->device)
+          (void)write(fd, header + p->sent, p->matched - p->sent);
+        close(fd);
+      }
+    }
+    remove_parser(&parsers);
   }
-  if (pbq_pid == getpid()) dispatch_sync(pbq, ^{});
+  os_unfair_lock_unlock(&mu);
+  if (pbq) dispatch_sync_f(pbq, NULL, barrier);
+  inside = 0;
 }
 
-#define IP(f) __attribute__((used, section("__DATA,__interpose"))) static const void *_i_##f[2] = {(void *)(uintptr_t)hdr_##f, (void *)(uintptr_t)f};
-#define IP2(h, o) __attribute__((used, section("__DATA,__interpose"))) static const void *_i_##h[2] = {(void *)(uintptr_t)h, (void *)(uintptr_t)o};
-IP(write) IP(writev) IP(close) IP(dup2) IP2(hdr_close_nc, close_nocancel)
+#ifndef HDR_TEST
+extern int close_nocancel(int) __asm__("_close$NOCANCEL");
+int hdr_close_nc(int fd) {
+  uint64_t before = generation;
+  int r = close_nocancel(fd);
+  if (!r) forget(fd, before);
+  return r;
+}
+
+#define IP(h, o) __attribute__((used, section("__DATA,__interpose"))) \
+  static const void *_i_##h[2] = {(void *)(uintptr_t)h, (void *)(uintptr_t)o};
+IP(hdr_write, write)
+IP(hdr_writev, writev)
+IP(hdr_close, close)
+IP(hdr_dup2, dup2)
+IP(hdr_close_nc, close_nocancel)
+#endif

@@ -2,13 +2,14 @@
 
 macOS `Terminal.app`처럼 OSC 52를 지원하지 않는 터미널에서 `rodeo`(또는 지정한 명령어)의 TTY `write`/`writev`를 인프로세스(`DYLD_INSERT_LIBRARIES`)로 인터포즈해 OSC 52 클립보드 쓰기 시퀀스를 가로채고, macOS 네이티브 `Pasteboard` API로 비동기 복사합니다.
 
-PTY 프록시 프로세스를 두지 않아 입력 지연이 0 ms이며 일반 출력 경로는 SIMD `memchr` 스캔 후 원본 버퍼를 복사 없이 그대로 전달합니다(`0.001 ms` 미만).
+PTY 프록시 프로세스를 두지 않습니다. 일반 텍스트와 완전한 OSC 8 링크 등은 `memchr`로 OSC 52 시작 위치를 확인한 뒤 원본 버퍼를 그대로 전달합니다.
 
 ## 주요 동작
 
-- **제로-PTY 인프로세스 인터포즈**: `rodeo`가 터미널 TTY에 직접 연결되며, `stdout`과 `/dev/tty` 등 모든 TTY FD 출력을 가로챕니다.
-- **OSC 52 파싱 및 필터링**: 청크 분할(`write`/`writev` 경계 포함), 4 MiB 본문 상한, `?`/빈 페이로드 무시, 공백·패딩 허용 Base64 디코딩을 지원하며 화면 출력에서 OSC 52만 제거합니다.
-- **네이티브 `Pasteboard` 비동기 워커**: 외부 `pbcopy` 프로세스 없이 `ApplicationServices`의 `PasteboardPutItemFlavor`(`public.utf8-plain-text`)를 단일 대기열(최신 1건 유지) 스레드에서 직접 호출합니다.
+- **터미널별 처리** — 같은 터미널에 연결된 `stdout`, `stderr`, `/dev/tty`의 분할 출력을 이어서 처리합니다. 자식 프로그램에 입력을 전달하는 PTY 마스터는 그대로 통과시킵니다.
+- **OSC 52 필터링** — `write`와 `writev` 경계를 넘어 분할된 시퀀스를 처리합니다. 본문은 4 MiB까지 허용하며 쿼리, 빈 값, 잘못된 패딩은 무시합니다. Base64 공백과 패딩 생략을 지원합니다.
+- **논블로킹 출력** — 일부만 쓸 수 있으면 필터링한 부분까지 포함해 원본 입력에서 소비한 바이트 수를 반환합니다. 남은 입력은 호출자가 재시도할 수 있습니다.
+- **비동기 복사** — macOS `Pasteboard`에 `public.utf8-plain-text`로 복사합니다. 현재 처리 중인 요청 외에 가장 최근 대기 요청 한 건만 보관합니다.
 
 ## 빌드 및 설치
 
@@ -36,4 +37,10 @@ hdr -- <명령어> [인자...]
 
 ## 제약 사항 (macOS)
 
-macOS 커널 정책상 SIP 보호 시스템 바이너리(`/usr/bin/*`, `/bin/*`) 및 `allow-dyld-environment-variables`가 없는 Hardened Runtime 서명 바이너리에는 `DYLD_INSERT_LIBRARIES`가 적용되지 않습니다. `codesign -dvv $(which rodeo)`에서 `runtime` 플래그가 없는 로컬/Homebrew/ad-hoc 서명 바이너리에서 동작합니다.
+SIP로 보호되는 시스템 바이너리와 Hardened Runtime 정책에 따라 `DYLD_INSERT_LIBRARIES`가 차단될 수 있습니다. `#!/usr/bin/env node`처럼 시스템 인터프리터를 거치는 스크립트도 영향을 받습니다. 이 경우 주입이 허용되는 로컬 인터프리터를 직접 지정하세요. 예를 들어 `hdr -- /opt/homebrew/bin/node /path/to/script.js`로 실행합니다.
+
+같은 스레드에서 필터 처리 중 재진입한 쓰기와 `fork` 후 `exec` 전 자식의 쓰기는 필터를 거치지 않습니다.
+
+## 테스트
+
+저장소 루트에서 `./tests/run.sh`를 실행합니다. C 컴파일러와 Python 3이 필요합니다. Linux와 macOS에서 가상 터미널로 부분 쓰기, 시퀀스 분할, FD 재사용, 시그널 재진입과 실행 스크립트를 검사합니다. 복사 대기열은 테스트용 API로 검사합니다. macOS에서는 실제 dylib를 빌드하고 로컬 실행 파일에 주입해 OSC 52 쿼리가 화면 출력에서 제거되는지도 확인합니다. 테스트는 시스템 클립보드를 변경하지 않습니다.

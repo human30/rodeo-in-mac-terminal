@@ -1,0 +1,262 @@
+// Exercise the interposed functions directly, with a manually drained serial queue.
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/uio.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <util.h>
+#else
+#include <pty.h>
+#endif
+
+#define HDR_TEST
+typedef pthread_mutex_t os_unfair_lock;
+#define OS_UNFAIR_LOCK_INIT PTHREAD_MUTEX_INITIALIZER
+#define os_unfair_lock_lock pthread_mutex_lock
+#define os_unfair_lock_unlock pthread_mutex_unlock
+typedef int dispatch_queue_t;
+#define dispatch_queue_create(label, attr) 1
+static void (*job)(void *);
+static void dispatch_async_f(int queue, void *ctx, void (*fn)(void *)) {
+  assert(queue && !ctx && !job);
+  job = fn;
+}
+static void run_job(void) {
+  assert(job);
+  void (*fn)(void *) = job;
+  job = NULL;
+  fn(NULL);
+}
+static void dispatch_sync_f(int queue, void *ctx, void (*fn)(void *)) {
+  assert(queue);
+  while (job) run_job();
+  fn(ctx);
+}
+typedef long CFIndex;
+typedef char *CFDataRef;
+static int live, created;
+static CFDataRef CFDataCreate(void *a, const unsigned char *p, CFIndex n) {
+  assert(!a && n > 0);
+  char *copy = malloc(n + 1);
+  assert(copy);
+  memcpy(copy, p, n);
+  copy[n] = 0;
+  live++;
+  created++;
+  return copy;
+}
+static void CFRelease(CFDataRef data) { free(data); live--; }
+static char clipboard[64];
+static void paste(CFDataRef data) {
+  assert(strlen(data) < sizeof clipboard);
+  strcpy(clipboard, data);
+}
+
+static int inject, calls;
+static ssize_t quota = -1;
+static ssize_t test_write(int fd, const void *buf, size_t n) {
+  calls++;
+  if (inject) {
+    inject = 0;
+    raise(SIGUSR1);
+  }
+  if (quota == 0) { errno = EAGAIN; return -1; }
+  if (quota > 0 && n > (size_t)quota) n = quota;
+  ssize_t r = write(fd, buf, n);
+  if (quota > 0 && r > 0) quota -= r;
+  return r;
+}
+#define write test_write
+#include "../libhdr.c"
+#undef write
+
+#define SEND(fd, text) assert(hdr_write(fd, text, sizeof(text)-1) == (ssize_t)sizeof(text)-1)
+#define HELLO "\033]52;c;aGVsbG8=\007"
+#define LINK "\033]8;;url\033\\text\033]8;;\033\\"
+static void expect(int fd, const char *s) {
+  char buf[256];
+  struct pollfd p = {fd, POLLIN, 0};
+  while (*s) {
+    assert(poll(&p, 1, 1000) == 1);
+    ssize_t n = read(fd, buf, sizeof buf);
+    assert(n > 0 && (size_t)n <= strlen(s) && !memcmp(buf, s, n));
+    s += n;
+  }
+  assert(poll(&p, 1, 0) == 0);
+}
+
+static void split(int m, int s) {
+  const char text[] = "a\033]5x" HELLO LINK "\033]52;c; Y W I \033\\b";
+  const size_t len = sizeof text - 1;
+  for (size_t i = 0; i <= len; i++) {
+    struct iovec v[] = {{(void *)text,i},{NULL,0},{(void *)(text+i),len-i}};
+    assert(hdr_writev(s, v, 3) == (ssize_t)len);
+    expect(m, "a\033]5x" LINK "b");
+    assert(live == 1);
+    run_job();
+    assert(!strcmp(clipboard,"ab") && !live);
+  }
+  for (size_t i = 0; i < len; i++) assert(hdr_write(s, text+i, 1) == 1);
+  expect(m, "a\033]5x" LINK "b");
+  run_job();
+  assert(!strcmp(clipboard,"ab"));
+  for (int i = 0; i < 1000; i++) {
+    SEND(s, HELLO);
+    assert(live == 1);
+  }
+  run_job();
+  assert(!strcmp(clipboard, "hello") && live == 0);
+  int before = created;
+  SEND(s, "\033]52;c;===\007\033]52;c;aA=A\007\033]52;c;YQ=\007\033]52;c;?\007\033]52;c;\007");
+  SEND(s, "\033]52;c;");
+  static char huge[1<<22];
+  memset(huge, 'A', sizeof huge);
+  assert(hdr_write(s, huge, sizeof huge) == sizeof huge);
+  SEND(s, "\007ok");
+  assert(created == before);
+  expect(m, "ok");
+  calls = 0;
+  SEND(s, LINK);
+  assert(calls == 1);
+  expect(m, LINK);
+}
+
+static void partial(int m, int s) {
+  const char text[] = "abc" HELLO "DEF";
+  size_t len = sizeof text - 1;
+  for (int i = 0; i <= 6; i++) {
+    int before = created;
+    quota = i;
+    ssize_t r = hdr_write(s, text, len);
+    if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
+    assert(r == i + (i >= 3 ? (ssize_t)sizeof(HELLO)-1 : 0));
+    quota = -1;
+    assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
+    expect(m, "abcDEF");
+    assert(created == before + 1);
+    run_job();
+  }
+  SEND(s, "\033]5");
+  quota = 0;
+  assert(hdr_write(s,"x",1) == -1 && errno == EAGAIN);
+  quota = 1;
+  assert(hdr_write(s,"x",1) == -1 && errno == EAGAIN);
+  quota = -1;
+  SEND(s, "x");
+  expect(m, "\033]5x");
+  struct iovec v[] = {{"Hi" HELLO,2+sizeof(HELLO)-1},{"Bye",3}};
+  quota = 3;
+  assert(hdr_writev(s, v, 2) == (ssize_t)sizeof(HELLO)-1+3);
+  quota = -1;
+  SEND(s,"ye");
+  expect(m, "HiBye");
+  run_job();
+}
+
+static void nonblocking(int m, int s) {
+  int flags = fcntl(s,F_GETFL);
+  assert(flags >= 0 && !fcntl(s,F_SETFL,flags|O_NONBLOCK));
+  static char buf[256*1024];
+  memset(buf,'X',sizeof buf);
+  int before = created;
+  struct iovec v[] = {{HELLO,sizeof(HELLO)-1},{buf,sizeof buf}};
+  ssize_t r = hdr_writev(s,v,2);
+  assert(r > (ssize_t)sizeof(HELLO)-1 && r < (ssize_t)sizeof buf);
+  size_t sent = r - (sizeof(HELLO)-1), got = 0;
+  while (got < sizeof buf) {
+    char out[4096];
+    if (got < sent) {
+      r = read(m,out,sizeof out);
+      assert(r > 0 && (size_t)r <= sent-got && !memcmp(buf,out,r));
+      got += r;
+    } else {
+      struct pollfd ready = {s, POLLOUT, 0};
+      assert(poll(&ready, 1, 1000) == 1);
+    }
+    if (sent < sizeof buf) {
+      r = hdr_write(s,buf+sent,sizeof buf-sent);
+      assert(r > 0 || (r < 0 && errno == EAGAIN));
+      if (r > 0) sent += r;
+    }
+  }
+  assert(!fcntl(s,F_SETFL,flags));
+  assert(created == before+1);
+  run_job();
+  assert(!strcmp(clipboard,"hello"));
+}
+
+static int sigfd;
+static void handler(int sig) {
+  (void)sig;
+  (void)hdr_write(sigfd,"!",1);
+}
+static void terminals(int m, int s) {
+  int m2,s2,alias = dup(s);
+  assert(alias >= 0 && !openpty(&m2,&s2,NULL,NULL,NULL));
+  SEND(s,"\033]52;c;aG");
+  SEND(s2,"ERROR");
+  SEND(alias,"VsbG8=\007");
+  expect(m2,"ERROR");
+  run_job();
+  assert(!strcmp(clipboard,"hello"));
+  struct termios t;
+  assert(!tcgetattr(s2,&t));
+  cfmakeraw(&t);
+  assert(!tcsetattr(s2,TCSANOW,&t));
+  SEND(m2,"\033");
+  expect(s2,"\033");
+  SEND(m2,HELLO);
+  expect(s2,HELLO);
+  sigfd = s;
+  assert(signal(SIGUSR1,handler) != SIG_ERR);
+  inject = 1;
+  SEND(s,"a" HELLO);
+  expect(m,"!a");
+  run_job();
+  int p[2];
+  assert(!pipe(p));
+  SEND(alias,"\033]5");
+  assert(hdr_dup2(p[1],alias)==alias);
+  SEND(alias,HELLO);
+  expect(p[0],HELLO);
+  SEND(s,"normal");
+  expect(m,"normal");
+  int other = dup(s);
+  assert(other >= 0);
+  SEND(other,"\033]52;c;");
+  assert(hdr_close(other) == 0);
+  SEND(s,"after close");
+  expect(m,"after close");
+  SEND(s2,"\033]5");
+  assert(dup2(p[1],s2)==s2); // deliberately bypass the hook
+  SEND(s,"\033]");
+  hdr_fini();
+  expect(p[0],"");
+  expect(m,"\033]");
+  close(p[0]); close(p[1]); close(alias); close(m2); close(s2);
+}
+
+int main(void) {
+  alarm(15);
+  int m,s;
+  assert(!openpty(&m,&s,NULL,NULL,NULL));
+  partial(m,s);
+  nonblocking(m,s);
+  split(m,s);
+  terminals(m,s);
+  assert(!job && !live);
+  close(m); close(s);
+  puts("PTY, write/writev retries, OSC 52, clipboard queue, signals and fd reuse passed");
+}
