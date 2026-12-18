@@ -56,6 +56,8 @@ def probe():
 check([], 2, "TTY required", subprocess.DEVNULL)
 check(["--"], 2, "usage:")
 check(["--", "hdr-nonexistent-command"], 127, "not found")
+check(["--", "--"], 127, "not found")
+check(["--", "-v"], 127, "not found")
 check(["--", "echo", "test"], 1, "libhdr.dylib")
 os.environ["PATH"] = str(hdr.parent) + os.pathsep + os.environ["PATH"]
 rodeo = hdr.with_name("rodeo")
@@ -72,5 +74,18 @@ for base in (root / "lib", root / "bin"):
     check(["one two"], 0, "<one two>" + (str(path) if sys.platform != "darwin" else ""))
     if sys.platform == "darwin":
         probe()
+link = root / "custom path" / "hdr"
+link.parent.mkdir()
+link.symlink_to("../bin/hdr")
+hdr = link
+check(["--", "printf", "<%s>", "", "two words", "-v"], 0, "<><two words><-v>")
+if sys.platform == "darwin":
+    probe()
+hdr = root / "missing:separator" / "hdr"
+hdr.parent.mkdir()
+hdr.write_bytes(link.read_bytes())
+hdr.chmod(0o755)
+hdr.with_name("libhdr.dylib").touch()
+check(["--", "printf", "test"], 1, "cannot contain")
 print("hdr launcher checks passed")
 PY
