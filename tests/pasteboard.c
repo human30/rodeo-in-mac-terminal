@@ -7,7 +7,7 @@
 #include "../libhdr.c"
 
 static void expect_text(const char *text, size_t repeats) {
-  assert(api.ready && board && !pending);
+  assert(api.ready && board && !pending.size);
   // Keep the verifier itself free of eager framework links. The first real
   // copy must have loaded both frameworks before we try to read the result.
   void *app = dlopen("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",

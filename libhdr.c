@@ -49,7 +49,12 @@ static pthread_key_t inside_key;
 static bool inside(void) { return pthread_getspecific(inside_key) != NULL; }
 static void set_inside(bool on) { pthread_setspecific(inside_key, on ? (void *)1 : NULL); }
 static dispatch_queue_t pbq;
-static CFDataRef pending;
+typedef struct {
+  size_t size;
+  u8 *heap;
+  u8 small[48];
+} ClipboardItem;
+static ClipboardItem pending;
 
 // The launcher only needs libSystem. Load the public clipboard frameworks
 // once on the first accepted copy, never for ordinary output or queries.
@@ -125,12 +130,37 @@ static const struct {
 // owns one item, subsequent copies can replace the single waiting item.
 static void copy_one(void *ctx) {
   (void)ctx;
+  bool nested = inside();
+  set_inside(true);
   os_unfair_lock_lock(&mu);
-  CFDataRef data = pending;
-  pending = NULL;
+  ClipboardItem item = pending;
+  pending = (ClipboardItem){0};
   os_unfair_lock_unlock(&mu);
-  paste(data);
-  api.release(data);
+
+  // Framework initialization and CFData creation belong to the worker.
+  // Items replaced while pending never need either operation.
+#ifndef HDR_TEST
+  static dispatch_once_t once;
+  dispatch_once_f(&once, NULL, load_clipboard);
+  if (!api.ready) {
+    free(item.heap);
+    set_inside(nested);
+    return;
+  }
+#endif
+  CFDataRef data;
+  if (item.heap && api.adopt && api.allocator) {
+    data = api.adopt(NULL, item.heap, (CFIndex)item.size, api.allocator);
+    if (data) item.heap = NULL;
+  } else {
+    data = api.copy(NULL, item.heap ? item.heap : item.small, (CFIndex)item.size);
+  }
+  free(item.heap);
+  if (data) {
+    paste(data);
+    api.release(data);
+  }
+  set_inside(nested);
 }
 
 // Values are one-based so zero can mark every non-alphabet byte.
@@ -145,7 +175,7 @@ typedef struct {
   unsigned acc, bits, pad;
   bool value, invalid;
   u8 *heap;
-  u8 small[48];
+  u8 small[sizeof pending.small];
 } Decoder;
 
 static void discard(Decoder *d) {
@@ -261,29 +291,24 @@ static void decode(Decoder *d, const u8 *src, size_t n) {
 static void enqueue(Decoder *d) {
   if (!d->used || d->invalid || d->bits == 6 || (d->pad && d->pad != d->bits / 2))
     return;
-#ifndef HDR_TEST
-  static dispatch_once_t once;
-  dispatch_once_f(&once, NULL, load_clipboard);
-  if (!api.ready) return;
-#endif
-  CFDataRef data;
-  if (d->heap && d->used > d->cap / 2 && api.adopt && api.allocator) {
-    data = api.adopt(NULL, d->heap, (CFIndex)d->used, api.allocator);
-    if (data) d->heap = NULL;
-  } else {
-    data = api.copy(NULL, d->heap ? d->heap : d->small, (CFIndex)d->used);
-  }
-  if (!data) return;
+  u8 *replaced = NULL;
   os_unfair_lock_lock(&mu);
   if (owner && !pbq) pbq = dispatch_queue_create("hdr", NULL);
   if (owner && pbq) {
-    CFDataRef old = pending;
-    pending = data;
-    data = old;
-    if (!old) dispatch_async_f(pbq, NULL, copy_one);
+    bool schedule = !pending.size;
+    replaced = pending.heap;
+    pending.size = d->used;
+    if (d->used <= sizeof pending.small) {
+      memcpy(pending.small, d->heap ? d->heap : d->small, d->used);
+      pending.heap = NULL;
+    } else {
+      pending.heap = d->heap;
+      d->heap = NULL;
+    }
+    if (schedule) dispatch_async_f(pbq, NULL, copy_one);
   }
   os_unfair_lock_unlock(&mu);
-  if (data) api.release(data);
+  free(replaced);
 }
 
 // Only incomplete sequences need state across calls. Descriptor numbers

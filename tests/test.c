@@ -29,8 +29,10 @@ typedef pthread_mutex_t os_unfair_lock;
 typedef int dispatch_queue_t;
 #define dispatch_queue_create(label, attr) 1
 static void (*job)(void *);
+static int scheduled;
 static void dispatch_async_f(int queue, void *ctx, void (*fn)(void *)) {
   assert(queue && !ctx && !job);
+  scheduled++;
   job = fn;
 }
 static void run_job(void) {
@@ -222,7 +224,8 @@ static void check_decode(const u8 *b, size_t n, size_t split_at) {
   decode(&p.decoder, b + split_at, n - split_at);
   end_osc(&p, true);
   if (!len) { assert(!job && !live); return; }
-  assert(job && live == 1 && last_size == len && !memcmp(pending, expected, len));
+  assert(job && !live && pending.size == len);
+  assert(!memcmp(pending.heap ? pending.heap : pending.small, expected, len));
   run_job();
 }
 
@@ -262,9 +265,10 @@ static void decoder_cases(int s) {
   SEND(s, "\033]52;c;");
   assert(hdr_write(s, huge, LIMIT-2) == LIMIT-2);
   SEND(s, "\007");
-  assert(transferred == before+1 && last_size == (LIMIT-2)*6/8);
-  for (size_t i = 0; i < last_size; i++) assert(pending[i] == 0);
+  assert(pending.heap && pending.size == (LIMIT-2)*6/8);
+  for (size_t i = 0; i < pending.size; i++) assert(pending.heap[i] == 0);
   run_job();
+  assert(transferred == before+1 && last_size == (LIMIT-2)*6/8);
   SEND(s, "\033]52;c;");
   assert(hdr_write(s, huge, LIMIT-1) == LIMIT-1);
   SEND(s, "\007");
@@ -278,7 +282,7 @@ static void split(int m, int s) {
     struct iovec v[] = {{(void *)text,i},{NULL,0},{(void *)(text+i),len-i}};
     assert(hdr_writev(s, v, 3) == (ssize_t)len);
     expect(m, "a\033]5x" LINK "b");
-    assert(live == 1);
+    assert(job && pending.size && !live);
     run_job();
     assert(!strcmp(clipboard,"ab") && !live);
   }
@@ -286,23 +290,24 @@ static void split(int m, int s) {
   expect(m, "a\033]5x" LINK "b");
   run_job();
   assert(!strcmp(clipboard,"ab"));
-  int before_allocations = allocations;
+  int before_allocations = allocations, before_data = created;
   for (int i = 0; i < 1000; i++) {
     SEND(s, HELLO);
     SEND(s, QUERY);
-    assert(live == 1);
+    assert(job && pending.size && !live);
   }
+  assert(created == before_data);
   assert(allocations == before_allocations); // no parser or body allocations
   run_job();
-  assert(!strcmp(clipboard, "hello") && live == 0);
-  int before = created;
+  assert(!strcmp(clipboard, "hello") && live == 0 && created == before_data+1);
+  int before = scheduled;
   SEND(s, "\033]52;c;===\007\033]52;c;aA=A\007\033]52;c;YQ=\007\033]52;c;?\007\033]52;c;\007");
   SEND(s, "\033]52;c;");
   static char huge[1<<22];
   memset(huge, 'A', sizeof huge);
   assert(hdr_write(s, huge, sizeof huge) == sizeof huge);
   SEND(s, "\007ok");
-  assert(created == before);
+  assert(scheduled == before);
   expect(m, "ok");
   calls = stats = 0;
   SEND(s, LINK);
@@ -317,7 +322,7 @@ static void split(int m, int s) {
 }
 
 static void interrupted_sequences(int m, int s) {
-  int before = created;
+  int before = scheduled;
   // CAN and SUB must stop consuming ordinary output, even across writes.
   SEND(s, "\033]52;c;YQ==");
   SEND(s, "\030after CAN\033]52;c;YWJj\032after SUB");
@@ -330,7 +335,7 @@ static void interrupted_sequences(int m, int s) {
   static char batch[65536 * (sizeof(QUERY) - 1)];
   for (size_t i = 0; i < sizeof batch; i += n) memcpy(batch + i, QUERY, n);
   assert(hdr_write(s, batch, sizeof batch) == sizeof batch);
-  assert(created == before && !job && !active);
+  assert(scheduled == before && !job && !active);
   SEND(s, HELLO "ok");
   expect(m, "ok");
   run_job();
@@ -340,14 +345,14 @@ static void interrupted_sequences(int m, int s) {
 static void invalid_writes(int m, int s) {
   int rd = open(ttyname(s), O_RDONLY | O_NOCTTY);
   assert(rd >= 0);
-  int before = created;
+  int before = scheduled;
   assert(hdr_write(rd, HELLO, sizeof(HELLO)-1) == -1 && errno == EBADF);
   SEND(s, "\033]5");
   struct iovec tail = {"2;c;YQ==\007", 9};
   assert(hdr_writev(rd, &tail, 1) == -1 && errno == EBADF);
   SEND(s, "2;c;?\007");
   assert(!hdr_close(rd));
-  assert(created == before && !job && !active);
+  assert(scheduled == before && !job && !active);
   expect(m, "");
 
   // Leave invalid buffers to the kernel. Never dereference them in the filter.
@@ -369,22 +374,22 @@ static void partial(int m, int s) {
   struct iovec grouped[] = {{"a",1}, {NULL,0}, {"bc",2}, {HELLO,sizeof(HELLO)-1},
                             {"D",1}, {"EF",2}};
   for (int i = 0; i <= 6; i++) {
-    int before = created;
+    int before = scheduled;
     vector_calls = 0;
     quota = i;
     ssize_t r = hdr_writev_nc(s, grouped, 6);
     assert(vector_calls == (i >= 3 ? 2 : 1));
     if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
     assert(r == i + (i >= 3 ? (ssize_t)sizeof(HELLO)-1 : 0));
-    assert(created == before + (i >= 3));
+    assert(scheduled == before + (i >= 3));
     quota = -1;
     assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
     expect(m, "abcDEF");
-    assert(created == before + 1);
+    assert(scheduled == before + 1);
     run_job();
   }
   for (int i = 0; i <= 6; i++) {
-    int before = created;
+    int before = scheduled;
     quota = i;
     ssize_t r = hdr_write(s, text, len);
     if (!i) { assert(r == -1 && errno == EAGAIN); r = 0; }
@@ -392,7 +397,7 @@ static void partial(int m, int s) {
     quota = -1;
     assert(hdr_write(s, text+r, len-r) == (ssize_t)len-r);
     expect(m, "abcDEF");
-    assert(created == before + 1);
+    assert(scheduled == before + 1);
     run_job();
   }
   SEND(s, "\033]5");
@@ -417,7 +422,7 @@ static void nonblocking(int m, int s) {
   assert(flags >= 0 && !fcntl(s,F_SETFL,flags|O_NONBLOCK));
   static char buf[256*1024];
   memset(buf,'X',sizeof buf);
-  int before = created;
+  int before = scheduled;
   struct iovec v[] = {{HELLO,sizeof(HELLO)-1},{buf,sizeof buf}};
   ssize_t r = hdr_writev(s,v,2);
   assert(r > (ssize_t)sizeof(HELLO)-1 && r < (ssize_t)sizeof buf);
@@ -439,7 +444,7 @@ static void nonblocking(int m, int s) {
     }
   }
   assert(!fcntl(s,F_SETFL,flags));
-  assert(created == before+1);
+  assert(scheduled == before+1);
   run_job();
   assert(!strcmp(clipboard,"hello"));
 }
