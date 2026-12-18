@@ -46,7 +46,8 @@ static void dispatch_sync_f(int queue, void *ctx, void (*fn)(void *)) {
 }
 typedef long CFIndex;
 typedef char *CFDataRef;
-static int live, created;
+static int live, created, transferred;
+static size_t last_size;
 static CFDataRef CFDataCreate(void *a, const unsigned char *p, CFIndex n) {
   assert(!a && n > 0);
   char *copy = malloc(n + 1);
@@ -55,13 +56,26 @@ static CFDataRef CFDataCreate(void *a, const unsigned char *p, CFIndex n) {
   copy[n] = 0;
   live++;
   created++;
+  last_size = (size_t)n;
   return copy;
+}
+#define kCFAllocatorMalloc ((void *)1)
+static CFDataRef CFDataCreateWithBytesNoCopy(void *a, unsigned char *p, CFIndex n, void *allocator) {
+  assert(!a && allocator == kCFAllocatorMalloc && n > 0);
+  live++;
+  created++;
+  transferred++;
+  last_size = (size_t)n;
+  return (char *)p;
 }
 static void CFRelease(CFDataRef data) { free(data); live--; }
 static char clipboard[64];
 static void paste(CFDataRef data) {
-  assert(strlen(data) < sizeof clipboard);
-  strcpy(clipboard, data);
+  // Large binary payloads are checked via pending before the worker runs.
+  if (last_size < sizeof clipboard) {
+    memcpy(clipboard, data, last_size);
+    clipboard[last_size] = 0;
+  }
 }
 
 static int inject, calls, interrupted, short_write;
@@ -134,6 +148,82 @@ static void check_scan(unsigned char *b, size_t n) {
       check_scan(b, n + 1);
     }
   }
+}
+
+// Independent bit-at-a-time reference, including optional padding. A value
+// of zero means that nothing should be submitted to the clipboard.
+static size_t reference(const u8 *src, size_t n, u8 *out) {
+  const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  unsigned bits = 0, pad = 0, value = 0;
+  size_t len = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (src[i] == ' ' || (src[i] >= '\t' && src[i] <= '\r')) continue;
+    if (src[i] == '=') { pad++; continue; }
+    const char *found = memchr(alphabet, src[i], 64);
+    if (pad || !found) return 0;
+    value = value << 6 | (unsigned)(found - alphabet);
+    bits += 6;
+    if (bits >= 8) { bits -= 8; out[len++] = (u8)(value >> bits); }
+  }
+  return bits == 6 || (pad && pad != bits / 2) ? 0 : len;
+}
+
+static void check_decode(const u8 *b, size_t n, size_t split_at) {
+  u8 expected[256];
+  size_t len = reference(b, n, expected);
+  Parser p = {0};
+  decode(&p.decoder, (const u8 *)"c;", 2);
+  decode(&p.decoder, b, split_at);
+  decode(&p.decoder, b + split_at, n - split_at);
+  end_osc(&p, true);
+  if (!len) { assert(!job && !live); return; }
+  assert(job && live == 1 && last_size == len && !memcmp(pending, expected, len));
+  run_job();
+}
+
+static void decoder_cases(int s) {
+  u8 block[192];
+  memset(block, 'A', sizeof block);
+  // Check each possible byte in every lane, including non-ASCII and NUL.
+  for (size_t i = 0; i < 64; i++) {
+    for (int x = 0; x < 256; x++) {
+      block[64 + i] = (u8)x;
+      check_decode(block, sizeof block, 0);
+    }
+    block[64 + i] = 'A';
+  }
+  for (size_t i = 0; i < sizeof block; i++) {
+    block[i] = (i % 3 == 0 ? 27 : i % 3 == 1 ? 24 : 26);
+    assert(osc_span(block, sizeof block) == i);
+    block[i] = 'A';
+  }
+  for (size_t i = 0; i < sizeof block; i++) block[i] = (u8)"a9Z/+1cX"[i % 8];
+  block[66] = '\n';
+  block[133] = ' ';
+  block[190] = block[191] = '=';
+  // Two spaces leave 188 alphabet bytes, so test both omitted and
+  // explicitly padded endings after inserting two more alphabet bytes.
+  for (size_t i = 0; i <= sizeof block; i++) {
+    if (i <= 190) check_decode(block, 190, i);
+    block[66] = 'x';
+    block[133] = 'Y';
+    check_decode(block, sizeof block, i);
+    block[66] = '\n';
+    block[133] = ' ';
+  }
+  int before = transferred;
+  static u8 huge[LIMIT];
+  memset(huge, 'A', sizeof huge);
+  SEND(s, "\033]52;c;");
+  assert(hdr_write(s, huge, LIMIT-2) == LIMIT-2);
+  SEND(s, "\007");
+  assert(transferred == before+1 && last_size == (LIMIT-2)*6/8);
+  for (size_t i = 0; i < last_size; i++) assert(pending[i] == 0);
+  run_job();
+  SEND(s, "\033]52;c;");
+  assert(hdr_write(s, huge, LIMIT-1) == LIMIT-1);
+  SEND(s, "\007");
+  assert(!live && !job && !active);
 }
 
 static void split(int m, int s) {
@@ -415,6 +505,7 @@ int main(void) {
   check_scan(input, 0);
   int m,s;
   assert(!openpty(&m,&s,NULL,NULL,NULL));
+  decoder_cases(s);
   partial(m,s);
   nonblocking(m,s);
   split(m,s);
