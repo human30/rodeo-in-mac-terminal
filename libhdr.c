@@ -6,7 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <signal.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -25,8 +25,14 @@ static const u8 header[] = "\033]52;";
 enum { HLEN = sizeof header - 1, LIMIT = 1 << 22 };
 
 static os_unfair_lock mu = OS_UNFAIR_LOCK_INIT;
-static _Thread_local volatile sig_atomic_t inside;
 static _Atomic pid_t owner;
+// Per-thread reentry flag. A pthread key, unlike _Thread_local storage, is
+// never allocated lazily on first access, so a signal handler can read it.
+// Valid only once owner is set.
+static pthread_key_t inside_key;
+
+static bool inside(void) { return pthread_getspecific(inside_key) != NULL; }
+static void set_inside(bool on) { pthread_setspecific(inside_key, on ? (void *)1 : NULL); }
 static dispatch_queue_t pbq;
 static _Atomic(CFDataRef) pending;
 
@@ -230,14 +236,28 @@ static void remove_parser(Parser **slot) {
   active = parsers != NULL;
 }
 
-static ssize_t filter(int fd, const struct iovec *v, int count, bool vector) {
-  int saved = errno;
-  if (inside || fd < 0 || count <= 0 || count > IOV_MAX || owner != getpid())
-    goto direct;
-  inside = 1;
-  // Never scan file, socket or pipe payloads. Do not cache fd numbers.
+// Write the literal prefix bytes a parser still holds, if its last descriptor
+// reaches the same terminal. Pin the description first: an unhooked dup2 or
+// close may have pointed the number elsewhere.
+static void release_held(Parser *p) {
+  int fd = fcntl(p->fd, F_DUPFD_CLOEXEC, 0);
+  if (fd < 0) return;
   dev_t device;
-  if (!character_device(fd, &device)) goto bypass;
+  if (character_device(fd, &device) && terminal(fd, &device) && device == p->device)
+    (void)write(fd, header + p->sent, p->matched - p->sent);
+  close(fd);
+}
+
+typedef ssize_t (*write_fn)(int, const void *, size_t);
+typedef ssize_t (*writev_fn)(int, const struct iovec *, int);
+
+// Exactly one of one/many is set: the call to make when the data passes through.
+static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, writev_fn many) {
+  int saved = errno;
+  if (owner != getpid() || inside() || fd < 0 || count <= 0 || count > IOV_MAX)
+    goto direct;
+  set_inside(true);
+  // Scan first: plain output with no pending sequence costs no system call.
   size_t total = 0;
   bool candidate = false;
   for (int i = 0; i < count; i++) {
@@ -246,7 +266,10 @@ static ssize_t filter(int fd, const struct iovec *v, int count, bool vector) {
     total += n;
     if (!candidate && plain(v[i].iov_base, n) < n) candidate = true;
   }
-  if (!total || (!candidate && !active) || !terminal(fd, &device)) goto bypass;
+  if (!total || (!candidate && !active)) goto bypass;
+  // Never filter file, socket or pipe payloads. Do not cache fd numbers.
+  dev_t device;
+  if (!character_device(fd, &device) || !terminal(fd, &device)) goto bypass;
 
   os_unfair_lock_lock(&mu);
   if (!owner) goto unlock;
@@ -272,32 +295,53 @@ static ssize_t filter(int fd, const struct iovec *v, int count, bool vector) {
   int error = errno;
   if (!p->matched && !p->osc) remove_parser(slot);
   os_unfair_lock_unlock(&mu);
-  inside = 0;
+  set_inside(false);
   errno = done < 0 ? error : saved;
   return done;
 
 unlock:
   os_unfair_lock_unlock(&mu);
 bypass:
-  inside = 0;
+  set_inside(false);
 direct:
   errno = saved;
-  return vector ? writev(fd, v, count) : write(fd, v->iov_base, v->iov_len);
+  return many ? many(fd, v, count) : one(fd, v->iov_base, v->iov_len);
 }
 
 ssize_t hdr_write(int fd, const void *b, size_t n) {
   struct iovec v = {(void *)b, n};
-  return filter(fd, &v, 1, false);
+  return filter(fd, &v, 1, write, NULL);
 }
 
 ssize_t hdr_writev(int fd, const struct iovec *v, int count) {
-  return filter(fd, v, count, true);
+  return filter(fd, v, count, NULL, writev);
+}
+
+// Before fd is closed, write the prefix bytes that it already reported as
+// written; nothing could continue them through this descriptor afterwards.
+static void settle(int fd) {
+  if (owner != getpid() || !active || inside()) return;
+  set_inside(true);
+  int saved = errno;
+  os_unfair_lock_lock(&mu);
+  for (Parser **slot = &parsers; *slot; ) {
+    Parser *p = *slot;
+    if (p->fd == fd && p->matched && !p->osc) {
+      release_held(p);
+      remove_parser(slot);
+    } else {
+      slot = &p->next;
+    }
+  }
+  os_unfair_lock_unlock(&mu);
+  errno = saved;
+  set_inside(false);
 }
 
 // A different thread may already have reused fd by the time close returns.
 static void forget(int fd, uint64_t before) {
-  if (inside || !active || owner != getpid()) return;
-  inside = 1;
+  if (owner != getpid() || !active || inside()) return;
+  set_inside(true);
   int saved = errno;
   os_unfair_lock_lock(&mu);
   Parser **slot = &parsers;
@@ -307,10 +351,11 @@ static void forget(int fd, uint64_t before) {
   }
   os_unfair_lock_unlock(&mu);
   errno = saved;
-  inside = 0;
+  set_inside(false);
 }
 
 int hdr_close(int fd) {
+  settle(fd);
   uint64_t before = generation;
   int r = close(fd);
   if (!r) forget(fd, before);
@@ -318,6 +363,7 @@ int hdr_close(int fd) {
 }
 
 int hdr_dup2(int a, int b) {
+  if (a != b) settle(b);
   uint64_t before = generation;
   int r = dup2(a, b);
   if (r >= 0 && a != b) forget(b, before);
@@ -329,38 +375,44 @@ __attribute__((constructor)) static void hdr_init(void) {
   struct stat st;
   if (!stat("/dev/tty", &st)) tty_alias = st.st_rdev;
 #endif
-  owner = getpid();
+  if (!pthread_key_create(&inside_key, NULL)) owner = getpid();
 }
 
 static void barrier(void *ctx) { (void)ctx; }
 
 __attribute__((destructor)) static void hdr_fini(void) {
-  if (owner != getpid() || inside) return;
-  inside = 1;
+  if (owner != getpid() || inside()) return;
+  set_inside(true);
   os_unfair_lock_lock(&mu);
   owner = 0;
   while (parsers) {
     Parser *p = parsers;
-    if (p->matched) {
-      // Pin the file description before checking it, even for unhooked closes.
-      int fd = fcntl(p->fd, F_DUPFD_CLOEXEC, 0);
-      if (fd >= 0) {
-        dev_t device;
-        if (character_device(fd, &device) && terminal(fd, &device) && device == p->device)
-          (void)write(fd, header + p->sent, p->matched - p->sent);
-        close(fd);
-      }
-    }
+    if (p->matched) release_held(p);
     remove_parser(&parsers);
   }
   os_unfair_lock_unlock(&mu);
   if (pbq) dispatch_sync_f(pbq, NULL, barrier);
-  inside = 0;
+  set_inside(false);
 }
 
 #ifndef HDR_TEST
 extern int close_nocancel(int) __asm__("_close$NOCANCEL");
+extern ssize_t write_nocancel(int, const void *, size_t) __asm__("_write$NOCANCEL");
+extern ssize_t writev_nocancel(int, const struct iovec *, int) __asm__("_writev$NOCANCEL");
+
+// Code built with __DARWIN_NON_CANCELABLE, or calling these directly, skips
+// the plain write/writev/close symbols.
+ssize_t hdr_write_nc(int fd, const void *b, size_t n) {
+  struct iovec v = {(void *)b, n};
+  return filter(fd, &v, 1, write_nocancel, NULL);
+}
+
+ssize_t hdr_writev_nc(int fd, const struct iovec *v, int count) {
+  return filter(fd, v, count, NULL, writev_nocancel);
+}
+
 int hdr_close_nc(int fd) {
+  settle(fd);
   uint64_t before = generation;
   int r = close_nocancel(fd);
   if (!r) forget(fd, before);
@@ -374,4 +426,6 @@ IP(hdr_writev, writev)
 IP(hdr_close, close)
 IP(hdr_dup2, dup2)
 IP(hdr_close_nc, close_nocancel)
+IP(hdr_write_nc, write_nocancel)
+IP(hdr_writev_nc, writev_nocancel)
 #endif
