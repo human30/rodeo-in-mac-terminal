@@ -7,15 +7,12 @@ sh -n hdr
 mkdir "$d/bin" "$d/lib"
 cp hdr "$d/bin/"
 if [ "$(uname -s)" = Darwin ]; then
-  cc -O3 -dynamiclib -o "$d/libhdr.dylib" libhdr.c -framework ApplicationServices -framework CoreFoundation
-  # A local executable avoids SIP. A query exercises dyld without changing the clipboard.
-  cc -x c -o "$d/probe" - <<'EOF'
-#include <unistd.h>
-int main(void) {
-  const char s[] = "A\033]52;c;?\007B";
-  return write(1, s, sizeof s - 1) != sizeof s - 1;
-}
-EOF
+  cc -O3 -Wall -Wextra -Werror -dynamiclib -o "$d/libhdr.dylib" libhdr.c \
+    -framework ApplicationServices -framework CoreFoundation
+  cc -O2 -Wall -Wextra -Werror tests/probe.c -o "$d/probe"
+  cc -O2 -Wall -Wextra -Werror "$@" tests/pasteboard.c -o "$d/pasteboard" \
+    -lutil -framework ApplicationServices -framework CoreFoundation
+  "$d/pasteboard"
 else
   # Linux checks path selection only. There is no dyld loader.
   touch "$d/libhdr.dylib"
@@ -23,7 +20,7 @@ fi
 cc -std=gnu11 -O2 -Wall -Wextra -Werror "$@" tests/test.c -pthread -lutil -o "$d/test"
 "$d/test"
 python3 - "$d" <<'PY'
-import os, pathlib, pty, select, subprocess, sys
+import errno, os, pathlib, pty, select, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()
 hdr = root / "bin/hdr"
 master, slave = pty.openpty()
@@ -31,6 +28,30 @@ def check(args, code, output, stdin=slave):
     p = subprocess.run([hdr, *args], stdin=stdin, capture_output=True, text=True, timeout=5)
     if p.returncode != code or output not in (p.stderr if code else p.stdout):
         raise SystemExit(f"{args} returned {p.returncode}, {p.stdout!r}, {p.stderr!r}")
+
+def probe():
+    # Darwin can wait for a controlling terminal to drain during process exit.
+    # Read as the child runs and close the master before waiting for it.
+    reader, writer = pty.openpty()
+    proc = subprocess.Popen([hdr, "--", root / "probe"], stdin=writer, stdout=writer,
+                            stderr=writer, start_new_session=True)
+    os.close(writer)
+    result = bytearray()
+    try:
+        while select.select([reader], [], [], 5)[0]:
+            try:
+                chunk = os.read(reader, 1024)
+            except OSError as e:
+                if e.errno != errno.EIO:
+                    raise
+                break
+            if not chunk:
+                break
+            result.extend(chunk)
+    finally:
+        os.close(reader)
+    if proc.wait(timeout=5) or result != b"ABCDE\033]FG\033]52;c;?\007H\033]5":
+        raise SystemExit(f"native OSC 52 filtering failed: {proc.returncode}, {result!r}")
 
 check([], 2, "TTY required", subprocess.DEVNULL)
 check(["--"], 2, "usage:")
@@ -50,8 +71,6 @@ for base in (root / "lib", root / "bin"):
     path = hdr.parent / "../lib/libhdr.dylib" if base.name == "lib" else lib
     check(["one two"], 0, "<one two>" + (str(path) if sys.platform != "darwin" else ""))
     if sys.platform == "darwin":
-        subprocess.run([hdr, "--", root / "probe"], stdin=slave, stdout=slave, check=True, timeout=5)
-        if not select.select([master], [], [], 2)[0] or os.read(master, 128) != b"AB":
-            raise SystemExit("native OSC 52 filtering failed")
+        probe()
 print("hdr launcher checks passed")
 PY
