@@ -64,10 +64,18 @@ static void paste(CFDataRef data) {
   strcpy(clipboard, data);
 }
 
-static int inject, calls;
+static int inject, calls, interrupted, short_write;
+static int blocked = -1, entered[2], resume[2];
 static ssize_t quota = -1;
 static ssize_t test_write(int fd, const void *buf, size_t n) {
   calls++;
+  if (blocked >= 0 && fd == blocked) {
+    char c = 0;
+    assert(write(entered[1], &c, 1) == 1);
+    assert(read(resume[0], &c, 1) == 1);
+  }
+  if (interrupted) { interrupted = 0; errno = EINTR; return -1; }
+  if (short_write && n > 1) n = 1;
   if (inject) {
     inject = 0;
     raise(SIGUSR1);
@@ -78,6 +86,13 @@ static ssize_t test_write(int fd, const void *buf, size_t n) {
   if (quota > 0 && r > 0) quota -= r;
   return r;
 }
+static int nc_calls;
+static ssize_t write_nocancel(int fd, const void *buf, size_t n) {
+  nc_calls++;
+  return test_write(fd, buf, n);
+}
+#define close_nocancel close
+#define writev_nocancel writev
 #include <sys/stat.h>
 static int stats;
 static int test_fstat(int fd, struct stat *st) { stats++; return fstat(fd, st); }
@@ -256,6 +271,66 @@ static void nonblocking(int m, int s) {
   assert(!strcmp(clipboard,"hello"));
 }
 
+static void replacement(int m, int s) {
+  int hole = dup(s);
+  assert(hole >= 0 && !close(hole));
+  SEND(s, "\033]5");
+  assert(hdr_dup2(-1, s) == -1 && errno == EBADF);
+  assert(hdr_dup2(s, -1) == -1 && errno == EBADF);
+  assert(hdr_dup2(hole, s) == -1 && errno == EBADF);
+  assert(hdr_dup2(s, s) == s);
+  SEND(s, "2;c;YQ==\007");
+  expect(m, "");
+  run_job();
+  assert(!strcmp(clipboard, "a"));
+
+  int alias = dup(s);
+  assert(alias >= 0);
+  SEND(alias, "\033]52");
+  short_write = interrupted = 1;
+  assert(hdr_close_nc(alias) == 0);
+  short_write = 0;
+  expect(m, "\033]52");
+
+  nc_calls = 0;
+  const char text[] = "x" QUERY "y";
+  assert(hdr_write_nc(s, text, sizeof text-1) == sizeof text-1);
+  struct iovec v[] = {{"A" QUERY, sizeof(QUERY)}, {"B", 1}};
+  assert(hdr_writev_nc(s, v, 2) == (ssize_t)sizeof(QUERY)+1);
+  assert(nc_calls == 4);
+  expect(m, "xyAB");
+}
+
+static void *blocked_writer(void *unused) {
+  (void)unused;
+  SEND(blocked, QUERY "text");
+  return NULL;
+}
+
+static void parallel_output(int m, int s) {
+  int m2, s2;
+  assert(!openpty(&m2, &s2, NULL, NULL, NULL));
+  assert(!pipe(entered) && !pipe(resume));
+  blocked = s;
+  pthread_t writer;
+  assert(!pthread_create(&writer, NULL, blocked_writer, NULL));
+  char c;
+  assert(read(entered[0], &c, 1) == 1);
+  // Neither the blocked write nor cancelling its thread may strand a lock.
+  SEND(s2, QUERY "independent");
+  expect(m2, "independent");
+  assert(!hdr_close(s2));
+  assert(!pthread_cancel(writer));
+  void *result;
+  assert(!pthread_join(writer, &result) && result == PTHREAD_CANCELED);
+  blocked = -1;
+  SEND(s, QUERY "resumed");
+  expect(m, "resumed");
+  assert(!active);
+  close(entered[0]); close(entered[1]); close(resume[0]); close(resume[1]);
+  close(m2);
+}
+
 static int sigfd;
 static void handler(int sig) {
   (void)sig;
@@ -325,6 +400,8 @@ int main(void) {
   split(m,s);
   interrupted_sequences(m,s);
   invalid_writes(m,s);
+  replacement(m,s);
+  parallel_output(m,s);
   terminals(m,s);
   assert(!job && !live);
   close(m); close(s);
