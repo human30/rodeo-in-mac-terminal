@@ -6,6 +6,19 @@ trap 'rm -rf "$d"' EXIT
 sh -n hdr
 mkdir "$d/bin" "$d/lib"
 cp hdr "$d/bin/"
+# Compile the target for the same architecture as libhdr. System printf and
+# /bin/sh may use arm64e or discard DYLD_* depending on the macOS host.
+cc -Wall -Wextra -Werror -x c -o "$d/bin/rodeo" - <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  const char *libs = getenv("DYLD_INSERT_LIBRARIES");
+  if (!libs) return 1;
+  for (int i = 1; i < argc; i++) printf("<%s>", argv[i]);
+  fputs(libs, stdout);
+  return 0;
+}
+EOF
 if [ "$(uname -s)" = Darwin ]; then
   cc -O3 -Wall -Wextra -Werror -dynamiclib -o "$d/libhdr.dylib" libhdr.c \
     -framework ApplicationServices -framework CoreFoundation
@@ -61,24 +74,21 @@ check(["--", "-v"], 127, "not found")
 check(["--", "echo", "test"], 1, "libhdr.dylib")
 os.environ["PATH"] = str(hdr.parent) + os.pathsep + os.environ["PATH"]
 rodeo = hdr.with_name("rodeo")
-rodeo.write_text('#!/bin/sh\nprintf "<%s>" "$@"\nprintf "%s" "$DYLD_INSERT_LIBRARIES"\n')
-rodeo.chmod(0o755)
 source = root / "libhdr.dylib"
 for base in (root / "lib", root / "bin"):
     lib = base / "libhdr.dylib"
     source.rename(lib)
     source = lib
-    check(["--", "printf", "<%s>", "one two", "three"], 0, "<one two><three>")
-    # SIP may strip DYLD_* when starting /bin/sh on macOS.
     path = hdr.parent / "../lib/libhdr.dylib" if base.name == "lib" else lib
-    check(["one two"], 0, "<one two>" + (str(path) if sys.platform != "darwin" else ""))
+    check(["--", rodeo, "one two", "three"], 0, "<one two><three>" + str(path))
+    check(["one two"], 0, "<one two>" + str(path))
     if sys.platform == "darwin":
         probe()
 link = root / "custom path" / "hdr"
 link.parent.mkdir()
 link.symlink_to("../bin/hdr")
 hdr = link
-check(["--", "printf", "<%s>", "", "two words", "-v"], 0, "<><two words><-v>")
+check(["--", rodeo, "", "two words", "-v"], 0, "<><two words><-v>" + str(path))
 if sys.platform == "darwin":
     probe()
 hdr = root / "missing:separator" / "hdr"
@@ -86,6 +96,6 @@ hdr.parent.mkdir()
 hdr.write_bytes(link.read_bytes())
 hdr.chmod(0o755)
 hdr.with_name("libhdr.dylib").touch()
-check(["--", "printf", "test"], 1, "cannot contain")
+check(["--", rodeo, "test"], 1, "cannot contain")
 print("hdr launcher checks passed")
 PY
