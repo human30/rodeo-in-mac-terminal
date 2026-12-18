@@ -118,6 +118,24 @@ static void expect(int fd, const char *s) {
   assert(poll(&p, 1, 0) == 0);
 }
 
+// A simple prefix oracle checks all length-0..8 strings over the five
+// distinct header bytes and one representative of every other byte.
+static void check_scan(unsigned char *b, size_t n) {
+  size_t expected = 0;
+  while (expected < n) {
+    size_t left = n - expected;
+    if (!memcmp(b + expected, header, left < HLEN ? left : HLEN)) break;
+    expected++;
+  }
+  assert(plain(b, n) == expected);
+  if (n < 8) {
+    for (size_t i = 0; i < sizeof header; i++) {
+      b[n] = header[i];
+      check_scan(b, n + 1);
+    }
+  }
+}
+
 static void split(int m, int s) {
   const char text[] = "a\033]5x" HELLO LINK "\033]52;c; Y W I \033\\b";
   const size_t len = sizeof text - 1;
@@ -393,6 +411,8 @@ static void terminals(int m, int s) {
 
 int main(void) {
   alarm(15);
+  unsigned char input[8];
+  check_scan(input, 0);
   int m,s;
   assert(!openpty(&m,&s,NULL,NULL,NULL));
   partial(m,s);

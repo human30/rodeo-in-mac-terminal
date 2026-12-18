@@ -7,12 +7,22 @@ else
   set -- rodeo ${1+"$@"}
 fi
 [ -t 0 ] || { echo "hdr: TTY required" >&2; exit 2; }
-cmd=$(command -v -- "$1") || { printf "hdr: '%s' not found\n" "$1" >&2; exit 127; }
+cmd=$1
 shift
-case "$cmd" in -*) cmd="./$cmd" ;; esac
+command -v -- "$cmd" >/dev/null || { printf "hdr: '%s' not found\n" "$cmd" >&2; exit 127; }
+case "$cmd" in
+  -*) cmd=$(command -v -- "$cmd")
+      case "$cmd" in -*) cmd="./$cmd" ;; esac ;;
+esac
 
 find_library() {
-  d=$(CDPATH= cd -P -- "$(dirname -- "$1")" && pwd -P) || return 1
+  # Keep the normal launch path in this shell. Use an absolute path so a
+  # later chdir in the target cannot change where dyld looks.
+  case "$1" in
+    /*) d=${1%/*} ;;
+    */*) d=$PWD/${1%/*} ;;
+    *) d=$PWD ;;
+  esac
   for p in "$d/libhdr.dylib" "$d/../lib/libhdr.dylib"; do
     if [ -f "$p" ] && [ -r "$p" ]; then return 0; fi
   done

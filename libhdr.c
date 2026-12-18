@@ -165,12 +165,32 @@ static bool terminal(int fd, dev_t *device) {
 // Return the length of the contiguous pass-through span, including OSC 0/8
 // and other escapes. Only a complete header or its trailing prefix can stop it.
 static size_t plain(const u8 *b, size_t n) {
-  for (size_t i = 0; i < n; ) {
-    const u8 *esc = memchr(b + i, 27, n - i);
+  if (!n) return 0;
+  const u8 *end = b + n, *cursor = b;
+  while (cursor < end) {
+    const u8 *esc = memchr(cursor, 27, (size_t)(end - cursor));
     if (!esc) break;
-    i = (size_t)(esc - b);
-    if (!memcmp(esc, header, n - i < HLEN ? n - i : HLEN)) return i;
-    i++;
+    size_t rest = (size_t)(end - esc);
+    if (rest < HLEN) {
+      if (!memcmp(esc, header, rest)) return (size_t)(esc - b);
+      cursor = esc + 1;
+      continue;
+    }
+    if (!memcmp(esc + 1, "]52;", 4)) return (size_t)(esc - b);
+    // A redraw can contain thousands of color changes and OSC 8 links.
+    // Every other possible header needs a '5' at least three bytes on.
+    const u8 *five = memchr(esc + 3, '5', rest - 3);
+    if (!five) {
+      if (end[-1] == 27) return n - 1;
+      if (end[-2] == 27 && end[-1] == ']') return n - 2;
+      break;
+    }
+    if (five[-2] == 27 && five[-1] == ']') {
+      size_t left = (size_t)(end - five);
+      if (left == 1 || (five[1] == '2' && (left == 2 || five[2] == ';')))
+        return (size_t)(five - b) - 2;
+    }
+    cursor = five + 1;
   }
   return n;
 }
@@ -317,7 +337,6 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
   int saved = errno;
   if (owner != getpid() || inside() || fd < 0 || !v || count <= 0 || count > IOV_MAX)
     goto direct;
-  set_inside(true);
   // Validate the whole vector before touching payloads. Darwin rejects
   // aggregate lengths above INT_MAX before copying any bytes.
 #ifdef __APPLE__
@@ -328,14 +347,15 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
   size_t total = 0;
   for (int i = 0; i < count; i++) {
     size_t n = v[i].iov_len;
-    if (n > max_write - total || (n && !v[i].iov_base)) goto bypass;
+    if (n > max_write - total || (n && !v[i].iov_base)) goto direct;
     total += n;
   }
   // Plain output with no pending sequence costs no extra system call.
   bool candidate = false;
   for (int i = 0; i < count && !candidate; i++)
     candidate = plain(v[i].iov_base, v[i].iov_len) < v[i].iov_len;
-  if (!total || (!candidate && !active)) goto bypass;
+  if (!total || (!candidate && !active)) goto direct;
+  set_inside(true);
   // Never filter file, socket or pipe payloads. Do not cache fd numbers.
   dev_t device;
   if (!character_device(fd, &device) || !terminal(fd, &device)) goto bypass;

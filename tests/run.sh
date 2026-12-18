@@ -91,6 +91,12 @@ hdr = link
 check(["--", rodeo, "", "two words", "-v"], 0, "<><two words><-v>" + str(path))
 if sys.platform == "darwin":
     probe()
+os.chdir(root)
+hdr = pathlib.Path("bin/hdr")
+check(["relative"], 0, "<relative>" + str(path))
+dash = root / "bin/-local-command"
+dash.symlink_to("rodeo")
+check(["--", "-local-command", "args"], 0, "<args>" + str(path))
 hdr = root / "missing:separator" / "hdr"
 hdr.parent.mkdir()
 hdr.write_bytes(link.read_bytes())
