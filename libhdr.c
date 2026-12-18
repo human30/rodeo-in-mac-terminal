@@ -293,6 +293,25 @@ static void release_parser(void *ctx) {
   if (retire) free_parser(p);
 }
 
+// Keep the cleanup scope (a setjmp boundary on glibc) local to the writes.
+static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count, write_fn emit) {
+  int error;
+  ssize_t done;
+  pthread_cleanup_push(release_parser, p);
+  done = 0;
+  p->fd = fd;
+  for (int i = 0; i < count; i++) {
+    ssize_t r = feed(p, fd, v[i].iov_base, v[i].iov_len, emit);
+    if (r < 0) { if (!done) done = -1; break; }
+    done += r;
+    if ((size_t)r < v[i].iov_len) break;
+  }
+  error = errno;
+  pthread_cleanup_pop(1);
+  if (done < 0) errno = error;
+  return done;
+}
+
 // Filtered spans must use the caller's matching write or write$NOCANCEL.
 static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, writev_fn many) {
   int saved = errno;
@@ -327,18 +346,8 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
 
   Parser *p = acquire_parser(device, -1, candidate);
   if (!p) goto bypass;
-  p->fd = fd;
-  ssize_t done = 0;
-  int error;
-  pthread_cleanup_push(release_parser, p);
-  for (int i = 0; i < count; i++) {
-    ssize_t r = feed(p, fd, v[i].iov_base, v[i].iov_len, one);
-    if (r < 0) { if (!done) done = -1; break; }
-    done += r;
-    if ((size_t)r < v[i].iov_len) break;
-  }
-  error = errno;
-  pthread_cleanup_pop(1);
+  ssize_t done = feedv(p, fd, v, count, one);
+  int error = errno;
   set_inside(false);
   errno = done < 0 ? error : saved;
   return done;
