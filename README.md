@@ -43,7 +43,7 @@ hdr -- <명령어> [인자...]
 
 ### 선택 사항 — zsh에서 더 빠르게 실행하기
 
-`hdr`와 `rodeo`가 `PATH`에 있으면 저장소 루트에서 `source ./hdr-fast.zsh`를 실행할 수 있습니다. 현재 zsh에서 `hdr`로 `rodeo`를 시작할 때 중간 셸 실행을 생략합니다. 사용자 지정 명령이나 다른 설치 구조는 기존 실행기가 처리합니다. `command hdr`로 기본 실행기를 직접 쓸 수 있고 `unfunction hdr`로 함수를 해제합니다.
+`hdr`와 `rodeo`가 `PATH`에 있으면 저장소 루트에서 `source ./hdr-fast.zsh`를 실행할 수 있습니다. 현재 zsh에서 `hdr`로 `rodeo`를 시작할 때 중간 셸 실행을 생략하며, 같은 디렉터리·상위 `lib`·심볼릭 링크 설치 구조를 모두 지원합니다. 사용자 지정 명령(`--`)은 기존 실행기가 처리합니다. `command hdr`로 기본 실행기를 직접 쓸 수 있고 `unfunction hdr`로 함수를 해제합니다.
 
 ## 제약 사항 (macOS)
 

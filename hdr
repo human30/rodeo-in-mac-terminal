@@ -35,5 +35,8 @@ if ! find_library "$0"; then
   }
 fi
 case "$p" in *:*) echo "hdr: library path cannot contain ':'" >&2; exit 1 ;; esac
-export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
+case ":${DYLD_INSERT_LIBRARIES-}:" in
+  *":$p:"*) ;;
+  *) export DYLD_INSERT_LIBRARIES="$p${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}" ;;
+esac
 exec "$cmd" "$@"

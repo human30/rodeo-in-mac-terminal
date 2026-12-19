@@ -37,6 +37,8 @@ if [ "$(uname -s)" = Darwin ]; then
   make -s -C "$d/src" install PREFIX="$d"
   cmp "$d/src/build/libhdr.dylib" "$d/lib/libhdr.dylib"
   cmp "$d/src/build/hdr" "$d/bin/hdr"
+  make -s -C "$d/src" clean
+  test ! -e "$d/src/build"
   if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict "$d/lib/libhdr.dylib"; fi
   mv "$d/lib/libhdr.dylib" "$d/libhdr.dylib"
   if otool -L "$d/libhdr.dylib" | grep -Eq '(ApplicationServices|CoreFoundation)\.framework/'; then
@@ -110,16 +112,33 @@ for base in (root / "lib", root / "bin"):
         probe()
         # Run two commands in the same shell. A function must never exec
         # over its caller or leave injection enabled for a later command.
+        alias = root / "alias.dylib"
+        alias.unlink(missing_ok=True)
+        alias.symlink_to(lib)
         script = '''
             source "$1" || exit 1
             hdr "" "one two" || exit 2
             [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 3
-            hdr -- "$2" "안녕" || exit 4
-            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 5
+            DYLD_INSERT_LIBRARIES="$3" hdr dedup || exit 4
+            DYLD_INSERT_LIBRARIES="$4" hdr prepend || exit 5
+            hdr -- "$2" "안녕" || exit 6
+            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 7
         '''
-        run = subprocess.run(["/bin/zsh", "-fc", script, "zsh", zsh_helper, rodeo],
+        run = subprocess.run(["/bin/zsh", "-fc", script, "zsh", zsh_helper, rodeo, str(path), str(alias)],
                              stdin=slave, capture_output=True, text=True, timeout=5, check=True)
-        assert run.stdout == f"<><one two>{path}<안녕>{path}", run.stdout
+        assert run.stdout == (f"<><one two>{path}<dedup>{path}"
+                              f"<prepend>{path}:{alias}<안녕>{path}"), run.stdout
+    else:
+        # On macOS runners with SIP disabled, pre-setting DYLD_INSERT_LIBRARIES
+        # with an arm64 dylib aborts the arm64e /bin/dash interpreter itself.
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES=str(path))
+        dedup = subprocess.run([hdr, "again"], stdin=slave, env=env, capture_output=True,
+                               text=True, timeout=5, check=True)
+        assert dedup.stdout == f"<again>{path}", dedup.stdout
+        env = dict(os.environ, DYLD_INSERT_LIBRARIES="/other.dylib")
+        prepend = subprocess.run([hdr, "plus"], stdin=slave, env=env, capture_output=True,
+                                 text=True, timeout=5, check=True)
+        assert prepend.stdout == f"<plus>{path}:/other.dylib", prepend.stdout
 link = root / "custom path" / "hdr"
 link.parent.mkdir()
 link.symlink_to("../bin/hdr")
@@ -127,6 +146,12 @@ hdr = link
 check(["--", rodeo, "", "two words", "-v"], 0, "<><two words><-v>" + str(path))
 if sys.platform == "darwin":
     probe()
+    # Symlinked hdr in PATH should also resolve libhdr.dylib in hdr-fast.zsh.
+    link_env = dict(os.environ, PATH=f"{link.parent}{os.pathsep}{os.environ['PATH']}")
+    run = subprocess.run(["/bin/zsh", "-fc", 'source "$1" && hdr via-link', "zsh", zsh_helper],
+                         stdin=slave, env=link_env, capture_output=True, text=True,
+                         timeout=5, check=True)
+    assert run.stdout == f"<via-link>{source}", run.stdout
 os.chdir(root)
 hdr = pathlib.Path("bin/hdr")
 check(["relative"], 0, "<relative>" + str(path))

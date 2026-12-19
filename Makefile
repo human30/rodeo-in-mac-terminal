@@ -3,7 +3,9 @@ PREFIX ?= $(HOME)/.local
 CFLAGS ?= -O3 -flto
 DITTO ?= /usr/bin/ditto
 
-.PHONY: all install test
+.DELETE_ON_ERROR:
+
+.PHONY: all install clean test
 all: build/hdr build/libhdr.dylib
 
 build/hdr: hdr Makefile
@@ -30,6 +32,9 @@ install: all
 	chmod 755 "$$tmp"; \
 	mv -f "$$tmp" "$(PREFIX)/lib/libhdr.dylib"
 	install -m 755 build/hdr "$(PREFIX)/bin/hdr"
+
+clean:
+	rm -rf build
 
 test:
 	./tests/run.sh

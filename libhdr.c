@@ -248,7 +248,17 @@ static void decode(Decoder *d, const u8 *src, size_t n) {
   }
   while (src < end && whitespace(*src)) src++;
   if (src == end) return;
-  if (!sextet[*src] && *src != '=') { discard(d); return; }
+  if (d->pad || *src == '=') {
+    // Only padding and whitespace may follow; no more bytes can be emitted.
+    for (; src < end; src++) {
+      if (whitespace(*src)) continue;
+      if (*src == '=' && ++d->pad <= 2) continue;
+      discard(d);
+      return;
+    }
+    return;
+  }
+  if (!sextet[*src]) { discard(d); return; }
   // At most three output bytes per four input bytes, including carry.
   size_t need = d->used + (d->bits + 6 * (size_t)(end - src)) / 8;
   u8 *out = reserve(d, need);
@@ -368,10 +378,11 @@ static bool terminal(int fd, dev_t *device) {
 typedef u8 Bytes16 __attribute__((vector_size(16)));
 
 static inline Bytes16 possible_headers(const u8 *s) {
-  Bytes16 second, third;
+  Bytes16 first, second, third;
+  memcpy(&first, s, sizeof first);
   memcpy(&second, s + 1, sizeof second);
   memcpy(&third, s + 2, sizeof third);
-  return (Bytes16)((second == ']') & (third == '5'));
+  return (Bytes16)((first == 27) & (second == ']') & (third == '5'));
 }
 #endif
 
@@ -431,6 +442,18 @@ static size_t osc_span(const u8 *s, size_t n) {
       uint8x16_t b = vminq_u8(v.val[2], v.val[3]);
       if (vminvq_u8(vminq_u8(a, b)) >= 32) { i += 64; continue; }
     }
+#elif defined(HDR_VECTOR_SCAN)
+    if (n - i >= 64) {
+      Bytes16 a, b, c, d;
+      memcpy(&a, s + i, sizeof a);
+      memcpy(&b, s + i + 16, sizeof b);
+      memcpy(&c, s + i + 32, sizeof c);
+      memcpy(&d, s + i + 48, sizeof d);
+      Bytes16 ctrl = (Bytes16)((a < 32) | (b < 32) | (c < 32) | (d < 32));
+      uint64_t words[2];
+      memcpy(words, &ctrl, sizeof words);
+      if (!(words[0] | words[1])) { i += 64; continue; }
+    }
 #endif
     size_t end = n - i > 64 ? i + 64 : n;
     for (; i < end; i++)
@@ -442,7 +465,7 @@ static size_t osc_span(const u8 *s, size_t n) {
 // Commit input in order. A short write never consumes the rest of the span
 // or runs a later clipboard operation. Prefix bytes accepted in a previous
 // call belong to that call even if they now have to be written literally.
-static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, write_fn emit) {
+static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, size_t known, write_fn emit) {
   size_t i = 0;
   while (i < n) {
     if (p->escaped) {
@@ -476,7 +499,8 @@ static ssize_t feed(Parser *p, int fd, const u8 *b, size_t n, write_fn emit) {
       if (p->sent == p->matched) p->matched = p->sent = 0;
       continue;
     }
-    size_t k = plain(b + i, n - i);
+    size_t k = known != SIZE_MAX ? known : plain(b + i, n - i);
+    known = SIZE_MAX;
     if (k) {
       ssize_t w = emit(fd, b + i, k);
       if (w <= 0) return i ? (ssize_t)i : w;
@@ -547,11 +571,12 @@ static void release_parser(void *ctx) {
   pthread_mutex_unlock(&p->io);
   os_unfair_lock_unlock(&mu);
   if (dispose) free_parser(p);
+  set_inside(false);
 }
 
 // Keep the cleanup scope (a setjmp boundary on glibc) local to the writes.
 static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
-                     write_fn emit, writev_fn many) {
+                     int first, size_t prefix, write_fn emit, writev_fn many) {
   int error;
   ssize_t done;
   pthread_cleanup_push(release_parser, p);
@@ -562,9 +587,14 @@ static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
     // contains an OSC. Stop before any complete or partial header.
     int end = i;
     size_t n = 0;
-    if (i + 1 < count && !p->matched && !p->osc) {
-      while (end < count && plain(v[end].iov_base, v[end].iov_len) == v[end].iov_len)
-        n += v[end++].iov_len;
+    if (!p->matched && !p->osc) {
+      if (i < first) {
+        // filter() already verified v[0..first-1] are plain.
+        while (end < first) n += v[end++].iov_len;
+      } else if (i + 1 < count && i > first) {
+        while (end < count && plain(v[end].iov_base, v[end].iov_len) == v[end].iov_len)
+          n += v[end++].iov_len;
+      }
     }
     ssize_t r;
     if (end - i >= 2) {
@@ -572,9 +602,13 @@ static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
       i = end - 1;
       if (!n) continue;
       r = many(fd, v + start, end - start);
+    } else if (end - i == 1 && i < first) {
+      if (!n) continue;
+      r = emit(fd, v[i].iov_base, n);
     } else {
+      size_t known = (!p->matched && !p->osc && i == first) ? prefix : SIZE_MAX;
       n = v[i].iov_len;
-      r = feed(p, fd, v[i].iov_base, n, emit);
+      r = feed(p, fd, v[i].iov_base, n, known, emit);
     }
     if (r < 0) { if (!done) done = -1; break; }
     done += r;
@@ -605,9 +639,13 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
     total += n;
   }
   // Plain output with no pending sequence costs no extra system call.
-  bool candidate = false;
-  for (int i = 0; i < count && !candidate; i++)
-    candidate = plain(v[i].iov_base, v[i].iov_len) < v[i].iov_len;
+  int first = 0;
+  size_t prefix = 0;
+  for (; first < count; first++) {
+    prefix = plain(v[first].iov_base, v[first].iov_len);
+    if (prefix < v[first].iov_len) break;
+  }
+  bool candidate = first < count;
   if (!total || (!candidate && !active)) goto direct;
   set_inside(true);
   // Never filter file, socket or pipe payloads. Do not cache fd numbers.
@@ -620,9 +658,8 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
 
   Parser *p = acquire_parser(device, -1, candidate);
   if (!p) goto bypass;
-  ssize_t done = feedv(p, fd, v, count, one, many);
+  ssize_t done = feedv(p, fd, v, count, first, prefix, one, many);
   int error = errno;
-  set_inside(false);
   errno = done < 0 ? error : saved;
   return done;
 
@@ -688,14 +725,19 @@ static int replace_fd(int fd, int source, int (*close_fn)(int)) {
     result = close_fn ? close_fn(fd) : dup2(source, fd);
   }
   error = errno;
-  if (result >= 0 && p->fd == fd) {
+#ifdef __APPLE__
+  // Darwin always closes the descriptor even when close(2) returns EINTR.
+  bool replaced = result >= 0 || (close_fn && error == EINTR);
+#else
+  bool replaced = result >= 0;
+#endif
+  if (replaced && p->fd == fd) {
     if (change.pin >= 0) flush_held(p, change.pin);
     p->matched = p->sent = 0;
     end_osc(p, false);
     p->fd = -1;
   }
   pthread_cleanup_pop(1);
-  set_inside(false);
   errno = error;
   return result;
 
@@ -742,17 +784,18 @@ __attribute__((destructor)) static void hdr_fini(void) {
     idle = p;
   }
   active = parsers != NULL;
+  dispatch_queue_t queue = pbq;
   os_unfair_lock_unlock(&mu);
   while (idle) {
     Parser *p = idle;
     idle = p->next;
-    if (p->matched) {
+    if (p->matched && p->fd >= 0) {
       int pin = fcntl(p->fd, F_DUPFD_CLOEXEC, 0);
       if (pin >= 0) { flush_held(p, pin); close_nocancel(pin); }
     }
     free_parser(p);
   }
-  if (pbq) dispatch_sync_f(pbq, NULL, barrier);
+  if (queue) dispatch_sync_f(queue, NULL, barrier);
   set_inside(false);
 }
 
