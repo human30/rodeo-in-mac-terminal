@@ -194,6 +194,8 @@ static void scan_boundaries(void) {
     assert(plain(buf, sizeof buf) == i);
     buf[i] = '[';
     assert(plain(buf, sizeof buf) == sizeof buf);
+    buf[i] = ']';
+    assert(plain(buf, sizeof buf) == sizeof buf);
   }
 }
 
@@ -259,6 +261,26 @@ static void decoder_cases(int s) {
     block[66] = '\n';
     block[133] = ' ';
   }
+  // Separate trailing padding or whitespace must not allocate or reallocate.
+  int before_alloc = allocations;
+  SEND(s, "\033]52;c;");
+  char inline47[62];
+  memset(inline47, 'A', sizeof inline47);
+  assert(hdr_write(s, inline47, sizeof inline47) == sizeof inline47);
+  SEND(s, "==  \007");
+  assert(allocations == before_alloc && pending.size == 46 && !pending.heap);
+  run_job();
+
+  char heap_chunk[126];
+  memset(heap_chunk, 'A', sizeof heap_chunk);
+  SEND(s, "\033]52;c;");
+  assert(hdr_write(s, heap_chunk, sizeof heap_chunk) == sizeof heap_chunk);
+  int after_body_alloc = allocations;
+  assert(after_body_alloc > before_alloc);
+  SEND(s, "==\n\007");
+  assert(allocations == after_body_alloc && pending.size == 94 && pending.heap);
+  run_job();
+
   int before = transferred;
   static u8 huge[LIMIT];
   memset(huge, 'A', sizeof huge);
@@ -479,9 +501,17 @@ static void replacement(int m, int s) {
   expect(m, "xyAB");
 }
 
+static int cleanup_inside = -1;
+static void check_cleanup_inside(void *unused) {
+  (void)unused;
+  cleanup_inside = inside();
+}
+
 static void *blocked_writer(void *unused) {
   (void)unused;
+  pthread_cleanup_push(check_cleanup_inside, NULL);
   SEND(blocked, QUERY "text");
+  pthread_cleanup_pop(0);
   return NULL;
 }
 
@@ -490,17 +520,23 @@ static void parallel_output(int m, int s) {
   assert(!openpty(&m2, &s2, NULL, NULL, NULL));
   assert(!pipe(entered) && !pipe(resume));
   blocked = s;
+  cleanup_inside = -1;
   pthread_t writer;
   assert(!pthread_create(&writer, NULL, blocked_writer, NULL));
   char c;
   assert(read(entered[0], &c, 1) == 1);
   // Neither the blocked write nor cancelling its thread may strand a lock.
-  SEND(s2, QUERY "independent");
+  // Plain vectors on another terminal still batch in one writev call.
+  vector_calls = 0;
+  struct iovec plain_v[] = {{"in", 2}, {"dep", 3}};
+  assert(hdr_writev_nc(s2, plain_v, 2) == 5 && vector_calls == 1);
+  SEND(s2, QUERY "endent");
   expect(m2, "independent");
   assert(!hdr_close(s2));
   assert(!pthread_cancel(writer));
   void *result;
   assert(!pthread_join(writer, &result) && result == PTHREAD_CANCELED);
+  assert(cleanup_inside == 0);
   blocked = -1;
   SEND(s, QUERY "resumed");
   expect(m, "resumed");
