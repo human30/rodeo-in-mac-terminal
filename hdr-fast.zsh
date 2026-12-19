@@ -1,9 +1,23 @@
-# Load with source in zsh. Keep the installed launcher for custom commands.
+# Load with source in zsh. Avoids spawning a subshell for hdr and hdr -- <cmd>.
 function hdr {
   emulate -L zsh
-  local launch=$commands[hdr] target=$commands[rodeo] lib
-  if [[ -t 0 && ${1-} != -- && $launch == /* && $target == /* &&
-        -x $launch && -x $target ]]; then
+  local launch=$commands[hdr] target lib
+  local -a args
+  if [[ ${1-} == -- ]]; then
+    if (( $# >= 2 )); then
+      if [[ $2 == */* ]]; then
+        target=$2
+      else
+        target=$commands[$2]
+      fi
+      (( $# > 2 )) && args=("${@[3,-1]}")
+    fi
+  else
+    target=$commands[rodeo]
+    args=("$@")
+  fi
+  if [[ -t 0 && $launch == /* && -x $launch &&
+        -n $target && -f $target && -x $target ]]; then
     local base=$launch:h
     if [[ -f $base/libhdr.dylib && -r $base/libhdr.dylib ]]; then
       lib=$base/libhdr.dylib
@@ -22,7 +36,8 @@ function hdr {
       if [[ ":$libs:" != *":$lib:"* ]]; then
         libs="$lib${libs:+:$libs}"
       fi
-      DYLD_INSERT_LIBRARIES=$libs command "$target" "$@"
+      [[ $target == -* ]] && target=./$target
+      DYLD_INSERT_LIBRARIES=$libs command -- "$target" "${args[@]}"
       return
     fi
   fi

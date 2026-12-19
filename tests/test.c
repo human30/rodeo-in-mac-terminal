@@ -185,7 +185,7 @@ static void scan_boundaries(void) {
   // Exercise the fast path after a color escape, including unaligned
   // headers that start in the final two bytes of a 64-byte scan.
   u8 buf[256];
-  for (size_t i = 1; i < 192; i++) {
+  for (size_t i = 0; i < 192; i++) {
     memset(buf, '5', sizeof buf);
     buf[0] = 27;
     assert(plain(buf, sizeof buf) == sizeof buf);
@@ -196,6 +196,11 @@ static void scan_boundaries(void) {
     assert(plain(buf, sizeof buf) == sizeof buf);
     buf[i] = ']';
     assert(plain(buf, sizeof buf) == sizeof buf);
+    // Also exercise the 16-byte and 64-byte SIMD paths without a leading ']'.
+    memset(buf, 'x', sizeof buf);
+    memcpy(buf + i, header, HLEN);
+    for (size_t k = 1; k <= HLEN; k++) assert(plain(buf, i+k) == i);
+    assert(plain(buf, sizeof buf) == i);
   }
 }
 
@@ -243,11 +248,25 @@ static void decoder_cases(int s) {
     block[64 + i] = 'A';
   }
   for (size_t i = 0; i < sizeof block; i++) {
-    block[i] = (i % 3 == 0 ? 27 : i % 3 == 1 ? 24 : 26);
+    block[i] = (i % 4 == 0 ? 27 : i % 4 == 1 ? 24 : i % 4 == 2 ? 26 : 7);
     assert(osc_span(block, sizeof block) == i);
+    // Byte 25 (EM) sits between CAN(24) and SUB(26) and must not terminate.
+    block[i] = (i % 3 == 0 ? '\n' : i % 3 == 1 ? '\r' : 25);
+    assert(osc_span(block, sizeof block) == sizeof block);
     block[i] = 'A';
   }
   for (size_t i = 0; i < sizeof block; i++) block[i] = (u8)"a9Z/+1cX"[i % 8];
+  // Exercise 60-char, 76-char, CRLF-wrapped, and mid-quantum whitespace Base64.
+  for (size_t stride = 58; stride <= 78; stride += 2) {
+    u8 wrapped[256];
+    size_t wlen = 0;
+    for (size_t i = 0; i < 180; i++) {
+      wrapped[wlen++] = block[i];
+      if ((i + 1) % stride == 0) { wrapped[wlen++] = '\r'; wrapped[wlen++] = '\n'; }
+    }
+    check_decode(wrapped, wlen, 0);
+    check_decode(wrapped, wlen, stride + 1);
+  }
   block[66] = '\n';
   block[133] = ' ';
   block[190] = block[191] = '=';

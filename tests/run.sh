@@ -22,7 +22,7 @@ EOF
 if [ "$(uname -s)" = Darwin ]; then
   # Exercise a clean install, leaving the user's build directory alone.
   mkdir "$d/src"
-  cp Makefile hdr libhdr.c "$d/src/"
+  cp Makefile hdr hdr-fast.zsh libhdr.c "$d/src/"
   # Exercise the ordinary-copy fallback, then upgrade it in place. The
   # compressed file must still be the exact signed Mach-O produced by clang.
   make -s -C "$d/src" install PREFIX="$d" DITTO=false CC="cc -Wall -Wextra -Werror"
@@ -37,6 +37,7 @@ if [ "$(uname -s)" = Darwin ]; then
   make -s -C "$d/src" install PREFIX="$d"
   cmp "$d/src/build/libhdr.dylib" "$d/lib/libhdr.dylib"
   cmp "$d/src/build/hdr" "$d/bin/hdr"
+  cmp "$d/src/hdr-fast.zsh" "$d/share/hdr/hdr-fast.zsh"
   make -s -C "$d/src" clean
   test ! -e "$d/src/build"
   if [ "$(uname -m)" = arm64 ]; then codesign --verify --strict "$d/lib/libhdr.dylib"; fi
@@ -121,13 +122,18 @@ for base in (root / "lib", root / "bin"):
             [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 3
             DYLD_INSERT_LIBRARIES="$3" hdr dedup || exit 4
             DYLD_INSERT_LIBRARIES="$4" hdr prepend || exit 5
-            hdr -- "$2" "안녕" || exit 6
-            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 7
+            hdr -- "$2" || exit 6
+            hdr -- "$2" "" "안녕" || exit 7
+            hdr -- rodeo from-path || exit 8
+            [[ -z $DYLD_INSERT_LIBRARIES ]] || exit 9
+            (hdr -- 2>/dev/null); [[ $? -eq 2 ]] || exit 10
+            (hdr -- hdr-nonexistent-command 2>/dev/null); [[ $? -eq 127 ]] || exit 11
         '''
         run = subprocess.run(["/bin/zsh", "-fc", script, "zsh", zsh_helper, rodeo, str(path), str(alias)],
                              stdin=slave, capture_output=True, text=True, timeout=5, check=True)
         assert run.stdout == (f"<><one two>{path}<dedup>{path}"
-                              f"<prepend>{path}:{alias}<안녕>{path}"), run.stdout
+                              f"<prepend>{path}:{alias}{path}"
+                              f"<><안녕>{path}<from-path>{path}"), run.stdout
     else:
         # On macOS runners with SIP disabled, pre-setting DYLD_INSERT_LIBRARIES
         # with an arm64 dylib aborts the arm64e /bin/dash interpreter itself.
