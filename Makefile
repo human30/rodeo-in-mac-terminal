@@ -19,7 +19,7 @@ build/libhdr.dylib: libhdr.c Makefile
 		-Wl,-install_name,@rpath/libhdr.dylib $(LDFLAGS) -o $@ libhdr.c
 
 install: all
-	install -d "$(PREFIX)/bin" "$(PREFIX)/lib"
+	install -d "$(PREFIX)/bin" "$(PREFIX)/lib" "$(PREFIX)/share/hdr"
 	# Cloning skips compression. Stage on the destination volume so rename
 	# preserves it and running processes keep their original mapped file.
 	@set -eu; \
@@ -32,6 +32,7 @@ install: all
 	chmod 755 "$$tmp"; \
 	mv -f "$$tmp" "$(PREFIX)/lib/libhdr.dylib"
 	install -m 755 build/hdr "$(PREFIX)/bin/hdr"
+	install -m 644 hdr-fast.zsh "$(PREFIX)/share/hdr/hdr-fast.zsh"
 
 clean:
 	rm -rf build

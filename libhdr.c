@@ -207,30 +207,50 @@ static bool whitespace(u8 c) {
 }
 
 #ifdef HDR_NEON
-// Deinterleave sixteen complete Base64 quanta. A lookup outside ASCII
-// yields zero, which subtracts to 255 just like an invalid ASCII byte.
-static size_t decode_blocks(const u8 *src, size_t n, u8 *dst) {
+static inline uint64_t neon_mask(uint8x16_t pred) {
+  return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(pred), 4)), 0);
+}
+
+// Deinterleave sixteen Base64 quanta at a time. When whitespace or padding
+// appears inside a block, commit the valid leading quanta and skip quantum-
+// aligned whitespace while keeping the lookup tables resident in registers.
+static size_t decode_blocks(const u8 *src, size_t n, u8 **dst_p) {
   const uint8x16x4_t low = vld1q_u8_x4(sextet);
   const uint8x16x4_t high = vld1q_u8_x4(sextet + 64);
+  const uint8x16_t v64 = vdupq_n_u8(64);
+  const uint8x16_t v63 = vdupq_n_u8(63);
+  const uint8x16_t v1 = vdupq_n_u8(1);
+  u8 *dst = *dst_p;
   size_t i = 0;
-  for (; n - i >= 64; i += 64) {
+  while (n - i >= 64) {
     uint8x16x4_t v = vld4q_u8(src + i);
     uint8x16_t check = vdupq_n_u8(0);
     for (int j = 0; j < 4; j++) {
       uint8x16_t x = v.val[j];
-      uint8x16_t value = vqtbx4q_u8(vqtbl4q_u8(low, x), high, vsubq_u8(x, vdupq_n_u8(64)));
-      v.val[j] = vsubq_u8(value, vdupq_n_u8(1));
+      uint8x16_t value = vqtbx4q_u8(vqtbl4q_u8(low, x), high, vsubq_u8(x, v64));
+      v.val[j] = vsubq_u8(value, v1);
       check = vorrq_u8(check, v.val[j]);
     }
-    if (vmaxvq_u8(check) > 63) break; // Scalar path handles whitespace and padding.
     uint8x16x3_t bytes = {{
       vorrq_u8(vshlq_n_u8(v.val[0], 2), vshrq_n_u8(v.val[1], 4)),
       vorrq_u8(vshlq_n_u8(v.val[1], 4), vshrq_n_u8(v.val[2], 2)),
       vorrq_u8(vshlq_n_u8(v.val[2], 6), v.val[3])
     }};
+    // Caller reserves at least 48 writable bytes at dst whenever n - i >= 64.
     vst3q_u8(dst, bytes);
-    dst += 48;
+    uint64_t bad = neon_mask(vcgtq_u8(check, v63));
+    if (__builtin_expect(!bad, 1)) {
+      dst += 48;
+      i += 64;
+      continue;
+    }
+    size_t good = (size_t)(__builtin_ctzll(bad) >> 2);
+    dst += good * 3;
+    i += good * 4;
+    if (!whitespace(src[i])) break;
+    do { i++; } while (i < n && whitespace(src[i]));
   }
+  *dst_p = dst;
   return i;
 }
 #endif
@@ -267,11 +287,7 @@ static void decode(Decoder *d, const u8 *src, size_t n) {
   while (src < end) {
     if (!d->bits && !d->pad) {
 #ifdef HDR_NEON
-      if (end - src >= 64) {
-        size_t consumed = decode_blocks(src, (size_t)(end - src), q);
-        src += consumed;
-        q += consumed / 4 * 3;
-      }
+      if (end - src >= 64) src += decode_blocks(src, (size_t)(end - src), &q);
 #endif
       while (end - src >= 4) {
         unsigned a = sextet[src[0]] - 1u, b = sextet[src[1]] - 1u;
@@ -377,12 +393,29 @@ static bool terminal(int fd, dev_t *device) {
 #define HDR_VECTOR_SCAN 1
 typedef u8 Bytes16 __attribute__((vector_size(16)));
 
-static inline Bytes16 possible_headers(const u8 *s) {
-  Bytes16 first, second, third;
-  memcpy(&first, s, sizeof first);
-  memcpy(&second, s + 1, sizeof second);
-  memcpy(&third, s + 2, sizeof third);
-  return (Bytes16)((first == 27) & (second == ']') & (third == '5'));
+static inline Bytes16 load16(const u8 *s) {
+  Bytes16 v;
+  memcpy(&v, s, sizeof v);
+  return v;
+}
+
+static inline bool any16(Bytes16 v) {
+#ifdef HDR_NEON
+  return vmaxvq_u8((uint8x16_t)v) != 0;
+#else
+  uint64_t words[2];
+  memcpy(words, &v, sizeof words);
+  return (words[0] | words[1]) != 0;
+#endif
+}
+
+static inline Bytes16 match_header(const u8 *s, Bytes16 bracket) {
+  return (Bytes16)((load16(s) == 27) & bracket & (load16(s + 2) == '5'));
+}
+
+static inline Bytes16 osc_control(Bytes16 x) {
+  // Matches BEL(7) and CAN..ESC(24..27); ignores whitespace (\t, \n, \r, ' ').
+  return (Bytes16)((x == 7) | ((Bytes16)(x - 24) <= 3));
 }
 #endif
 
@@ -392,6 +425,28 @@ static size_t plain(const u8 *b, size_t n) {
   if (!n) return 0;
   const u8 *end = b + n, *cursor = b;
   while (cursor < end) {
+#ifdef HDR_VECTOR_SCAN
+    // Ordinary text and CSI color codes rarely contain ']'. Scan for ']' at
+    // offset +1 first and verify "\033]5" only on a hit, preserving 2 trailing
+    // bytes so split 1- or 2-byte prefixes still reach the exact check below.
+    while (end - cursor >= 66) {
+      Bytes16 m0 = load16(cursor + 1) == ']';
+      Bytes16 m1 = load16(cursor + 17) == ']';
+      Bytes16 m2 = load16(cursor + 33) == ']';
+      Bytes16 m3 = load16(cursor + 49) == ']';
+      if (__builtin_expect(any16(m0 | m1 | m2 | m3), 0)) {
+        Bytes16 hit = match_header(cursor, m0) | match_header(cursor + 16, m1) |
+                      match_header(cursor + 32, m2) | match_header(cursor + 48, m3);
+        if (any16(hit)) break;
+      }
+      cursor += 64;
+    }
+    while (end - cursor >= 18) {
+      Bytes16 m = load16(cursor + 1) == ']';
+      if (__builtin_expect(any16(m), 0) && any16(match_header(cursor, m))) break;
+      cursor += 16;
+    }
+#endif
     const u8 *esc = memchr(cursor, 27, (size_t)(end - cursor));
     if (!esc) break;
     size_t rest = (size_t)(end - esc);
@@ -402,19 +457,7 @@ static size_t plain(const u8 *b, size_t n) {
     }
     if (!memcmp(esc + 1, "]52;", 4)) return (size_t)(esc - b);
     cursor = esc + 1;
-#ifdef HDR_VECTOR_SCAN
-    // Color parameters and timestamps can both contain many '5' bytes.
-    // Check 64 possible starts together, leaving two bytes for a split
-    // prefix. Any candidate is verified by the exact search above.
-    while (end - cursor >= 66) {
-      Bytes16 candidates = possible_headers(cursor) | possible_headers(cursor + 16) |
-                           possible_headers(cursor + 32) | possible_headers(cursor + 48);
-      uint64_t words[2];
-      memcpy(words, &candidates, sizeof words);
-      if (words[0] | words[1]) break;
-      cursor += 64;
-    }
-#else
+#ifndef HDR_VECTOR_SCAN
     // A header needs a '5' at offset two. Preserve shorter trailing prefixes.
     const u8 *five = memchr(cursor + 2, '5', rest - 3);
     cursor = (five ? five : end) - 2;
@@ -430,35 +473,34 @@ static void end_osc(Parser *p, bool commit) {
   p->osc = p->escaped = false;
 }
 
-// BEL, ESC, CAN and SUB are all below 32. Skip blocks that cannot contain
-// any of them, then stop at the exact byte even for wrapped Base64.
+// Skip blocks that cannot contain BEL, ESC, CAN or SUB, even when Base64 is
+// line-wrapped with CR/LF, then stop at the exact terminator byte.
 static size_t osc_span(const u8 *s, size_t n) {
   size_t i = 0;
-  while (i < n) {
-#ifdef HDR_NEON
-    if (n - i >= 64) {
-      uint8x16x4_t v = vld1q_u8_x4(s + i);
-      uint8x16_t a = vminq_u8(v.val[0], v.val[1]);
-      uint8x16_t b = vminq_u8(v.val[2], v.val[3]);
-      if (vminvq_u8(vminq_u8(a, b)) >= 32) { i += 64; continue; }
+#ifdef HDR_VECTOR_SCAN
+  while (n - i >= 64) {
+    Bytes16 hit = osc_control(load16(s + i)) | osc_control(load16(s + i + 16)) |
+                  osc_control(load16(s + i + 32)) | osc_control(load16(s + i + 48));
+    if (__builtin_expect(any16(hit), 0)) {
+      size_t end = i + 64;
+      for (; i < end; i++)
+        if (s[i] == 7 || s[i] == 27 || s[i] == 24 || s[i] == 26) return i;
+      continue;
     }
-#elif defined(HDR_VECTOR_SCAN)
-    if (n - i >= 64) {
-      Bytes16 a, b, c, d;
-      memcpy(&a, s + i, sizeof a);
-      memcpy(&b, s + i + 16, sizeof b);
-      memcpy(&c, s + i + 32, sizeof c);
-      memcpy(&d, s + i + 48, sizeof d);
-      Bytes16 ctrl = (Bytes16)((a < 32) | (b < 32) | (c < 32) | (d < 32));
-      uint64_t words[2];
-      memcpy(words, &ctrl, sizeof words);
-      if (!(words[0] | words[1])) { i += 64; continue; }
-    }
-#endif
-    size_t end = n - i > 64 ? i + 64 : n;
-    for (; i < end; i++)
-      if (s[i] == 7 || s[i] == 27 || s[i] == 24 || s[i] == 26) return i;
+    i += 64;
   }
+  while (n - i >= 16) {
+    if (__builtin_expect(any16(osc_control(load16(s + i))), 0)) {
+      size_t end = i + 16;
+      for (; i < end; i++)
+        if (s[i] == 7 || s[i] == 27 || s[i] == 24 || s[i] == 26) return i;
+      continue;
+    }
+    i += 16;
+  }
+#endif
+  for (; i < n; i++)
+    if (s[i] == 7 || s[i] == 27 || s[i] == 24 || s[i] == 26) return i;
   return n;
 }
 
@@ -622,7 +664,6 @@ static ssize_t feedv(Parser *p, int fd, const struct iovec *v, int count,
 
 // Filtered spans must use the caller's matching write or write$NOCANCEL.
 static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, writev_fn many) {
-  int saved = errno;
   if (owner != getpid() || inside() || fd < 0 || !v || count <= 0 || count > IOV_MAX)
     goto direct;
   // Validate the whole vector before touching payloads. Darwin rejects
@@ -647,6 +688,7 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
   }
   bool candidate = first < count;
   if (!total || (!candidate && !active)) goto direct;
+  int saved = errno;
   set_inside(true);
   // Never filter file, socket or pipe payloads. Do not cache fd numbers.
   dev_t device;
@@ -665,8 +707,8 @@ static ssize_t filter(int fd, const struct iovec *v, int count, write_fn one, wr
 
 bypass:
   set_inside(false);
-direct:
   errno = saved;
+direct:
   return many ? many(fd, v, count) : one(fd, v->iov_base, v->iov_len);
 }
 
@@ -704,13 +746,15 @@ static void release_replacement(void *ctx) {
 // Pin the old description, but commit its prefix only if close/dup2 succeeds.
 // A failed dup2 must leave a split OSC 52 intact for the next write.
 static int replace_fd(int fd, int source, int (*close_fn)(int)) {
+  if (fd < 0 || owner != getpid() || !active || inside())
+    return close_fn ? close_fn(fd) : dup2(source, fd);
   int saved = errno;
-  if (fd < 0 || owner != getpid() || !active || inside()) goto direct;
   set_inside(true);
   Parser *p = acquire_parser(0, fd, false);
   if (!p) {
     set_inside(false);
-    goto direct;
+    errno = saved;
+    return close_fn ? close_fn(fd) : dup2(source, fd);
   }
   Replacement change = {p, -1};
   int result, error;
@@ -740,10 +784,6 @@ static int replace_fd(int fd, int source, int (*close_fn)(int)) {
   pthread_cleanup_pop(1);
   errno = error;
   return result;
-
-direct:
-  errno = saved;
-  return close_fn ? close_fn(fd) : dup2(source, fd);
 }
 
 int hdr_close(int fd) {
